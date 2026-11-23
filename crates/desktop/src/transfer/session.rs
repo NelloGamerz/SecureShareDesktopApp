@@ -240,6 +240,10 @@ pub struct LegacyV1Session {
     client: HttpClient,
     endpoint: String,
     token: String,
+    /// The device-auth JWT presented on the handshake, if the backend issued
+    /// one. Distinct from `token`: that authenticates the transfer, this
+    /// authenticates the sender's device to the receiver.
+    device_token: Option<String>,
     transfer_key: std::sync::RwLock<[u8; 32]>,
     /// How the receiver asked for chunks to be encoded.
     ///
@@ -264,6 +268,7 @@ impl LegacyV1Session {
             client,
             endpoint: endpoint.into(),
             token: token.into(),
+            device_token: None,
             transfer_key: std::sync::RwLock::new([0u8; 32]),
             chunk_encoding: std::sync::RwLock::new(ChunkEncoding::Identity),
             receiver_key: tokio::sync::Mutex::new(None),
@@ -274,6 +279,13 @@ impl LegacyV1Session {
     /// to share one wants.
     pub fn to(endpoint: impl Into<String>, token: impl Into<String>) -> Self {
         Self::new(HttpClient::new(), endpoint, token)
+    }
+
+    /// Present this device-auth token on the handshake.
+    pub fn with_device_token(mut self, token: Option<String>) -> Self {
+        self.device_token = token;
+
+        self
     }
 
     /// The endpoint this session is aimed at.
@@ -424,6 +436,7 @@ impl ProtocolSession for LegacyV1Session {
                 &crypto::encode_public_key(&ephemeral.public_key),
                 request.file_size,
                 request.expected,
+                self.device_token.as_deref(),
             )
             .await?;
 
@@ -645,6 +658,9 @@ pub struct FailoverV1Session {
     /// Best first. Index 0 is the route the transfer chose to start on.
     routes: Vec<String>,
     token: String,
+    /// Carried to every route's session: the device is the same whichever path
+    /// reaches the receiver.
+    device_token: Option<String>,
     /// The active route and the session aimed at it, swapped together so a
     /// caller never sees a route index and a session that disagree.
     state: tokio::sync::RwLock<(usize, Arc<LegacyV1Session>)>,
@@ -655,14 +671,21 @@ pub struct FailoverV1Session {
 impl FailoverV1Session {
     /// A session starting on the best route. An empty list is treated as one
     /// unusable route, which fails every request rather than panicking.
-    pub fn new(routes: Vec<String>, token: impl Into<String>) -> Self {
+    pub fn new(
+        routes: Vec<String>,
+        token: impl Into<String>,
+        device_token: Option<String>,
+    ) -> Self {
         let token = token.into();
         let first = routes.first().cloned().unwrap_or_default();
+        let initial = LegacyV1Session::to(first, token.clone())
+            .with_device_token(device_token.clone());
 
         Self {
             routes,
             token: token.clone(),
-            state: tokio::sync::RwLock::new((0, Arc::new(LegacyV1Session::to(first, token)))),
+            device_token,
+            state: tokio::sync::RwLock::new((0, Arc::new(initial))),
             switching: tokio::sync::Mutex::new(()),
         }
     }
@@ -697,7 +720,8 @@ impl FailoverV1Session {
 
         let next = (failed + 1) % self.routes.len();
         let previous = Arc::clone(&state.1);
-        let replacement = LegacyV1Session::to(self.routes[next].clone(), self.token.clone());
+        let replacement = LegacyV1Session::to(self.routes[next].clone(), self.token.clone())
+            .with_device_token(self.device_token.clone());
 
         // Agreed with the receiver, not with a route: the replacement must
         // encrypt exactly as the failed session did.
@@ -885,6 +909,7 @@ mod tests {
         let session = FailoverV1Session::new(
             vec!["http://127.0.0.1:1".into(), "http://127.0.0.1:2".into()],
             "token",
+            None,
         );
 
         {
@@ -913,7 +938,7 @@ mod tests {
     /// With one route there is nowhere to move, and a dead one must not loop.
     #[tokio::test]
     async fn a_single_route_does_not_cycle() {
-        let session = FailoverV1Session::new(vec!["http://127.0.0.1:1".into()], "token");
+        let session = FailoverV1Session::new(vec!["http://127.0.0.1:1".into()], "token", None);
 
         session
             .capabilities()

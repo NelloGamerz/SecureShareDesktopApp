@@ -18,6 +18,12 @@ pub enum ServerCommand {
         /// falls back to the tunnel on error.
         #[serde(default)]
         transport_manifest: Option<serde_json::Value>,
+        /// The short-lived device-auth JWT the backend minted for this
+        /// transfer. The sender presents it on the direct handshake and the
+        /// receiver verifies it offline. Absent from an older backend, which is
+        /// why it is optional and defaulted.
+        #[serde(default, rename = "authToken", alias = "auth_token")]
+        auth_token: Option<String>,
     },
 
     #[serde(rename = "CANCEL_TRANSFER")]

@@ -370,7 +370,11 @@ impl UploadManager {
         let mut routes = vec![metadata.endpoint.clone()];
         routes.extend(metadata.fallback_endpoint.clone());
 
-        let session = FailoverV1Session::new(routes, metadata.auth_token.clone());
+        let session = FailoverV1Session::new(
+            routes,
+            metadata.auth_token.clone(),
+            metadata.sender_auth_token.clone(),
+        );
 
         /*
          * What the receiver will accept, asked before anything is planned.
@@ -520,6 +524,7 @@ impl UploadManager {
                 transfer_key,
                 auth_token: metadata.auth_token.clone(),
             }),
+            sender_auth_token: Mutex::new(metadata.sender_auth_token.clone()),
             endpoint: metadata.endpoint.clone(),
             network_type: metadata.network_type.clone(),
             files,
@@ -1086,7 +1091,8 @@ impl UploadManager {
          * transfer is actually going to use, not from whatever the endpoint
          * field says.
          */
-        let session = LegacyV1Session::to(state.endpoint.clone(), token.clone());
+        let session = LegacyV1Session::to(state.endpoint.clone(), token.clone())
+            .with_device_token(state.sender_auth_token());
 
         /*
          * What does the receiver already have? A receiver that has never heard
@@ -1519,6 +1525,21 @@ impl UploadManager {
             return self.start(metadata).await;
         }
 
+        /*
+         * A RESUME reaches the sender as another `START_TRANSFER`, carrying a
+         * freshly minted token. Replace the one this transfer holds rather than
+         * append: the handshake presents exactly one, and the old one may
+         * already have expired.
+         */
+        if let Some(fresh) = metadata.sender_auth_token {
+            if state.set_sender_auth_token(Some(fresh)) {
+                tracing::info!(
+                    transfer_id = %metadata.transfer_id,
+                    "replaced the sender auth token on resume"
+                );
+            }
+        }
+
         self.resume(&metadata.transfer_id).await
     }
 
@@ -1668,6 +1689,9 @@ fn restored_state(
         // Left empty deliberately: the key and token were never on disk. A
         // resume reads them back out of the keychain.
         credentials: Mutex::new(TransferCredentials::default()),
+        // The token is short-lived and never written to disk; a resume carries
+        // a fresh one on its own `START_TRANSFER`.
+        sender_auth_token: Mutex::new(None),
         endpoint: record.endpoint.clone(),
         network_type: record.network_type.clone(),
         files: record.file_infos(),
@@ -2215,6 +2239,7 @@ mod tests {
             endpoint: "https://receiver.example".into(),
             fallback_endpoint: None,
             auth_token: "token".into(),
+            sender_auth_token: None,
             chunk_size: Some(1024),
             concurrency: Some(1),
             max_retries: Some(1),
@@ -2339,6 +2364,7 @@ mod tests {
             endpoint: "https://receiver.example".into(),
             fallback_endpoint: None,
             auth_token: String::new(),
+            sender_auth_token: None,
             chunk_size: None,
             concurrency: None,
             max_retries: None,
@@ -2740,6 +2766,7 @@ mod resume_tests {
             endpoint: endpoint.to_string(),
             fallback_endpoint: None,
             auth_token: "a-token".into(),
+            sender_auth_token: None,
             chunk_size: Some(CHUNK),
             concurrency: Some(1),
             max_retries: Some(1),

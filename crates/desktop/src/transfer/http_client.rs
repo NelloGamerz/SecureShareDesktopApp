@@ -338,22 +338,44 @@ impl HttpClient {
         sender_ephemeral_public_key: &str,
         file_size: u64,
         expected: Option<&crate::transfer::integrity::ExpectedTransfer>,
+        device_token: Option<&str>,
     ) -> Result<SessionStart> {
         let base = Self::normalize_endpoint(endpoint);
         let url = format!("{base}/transfer/start");
 
-        let request = StartTransferRequest {
+        let request_body = StartTransferRequest {
             transfer_id: transfer_id.to_owned(),
             sender_ephemeral_public_key: sender_ephemeral_public_key.to_owned(),
             file_size,
             expected: expected.cloned(),
         };
 
-        let response = self
+        /*
+         * The device-auth token is presented before the first handshake byte.
+         * `Authorization` already carries the transfer token, so the JWT goes
+         * under its own header. An old backend issues none; the receiver then
+         * has no expectations either and does not ask for it.
+         */
+        let mut request = self
             .0
             .post(url)
-            .header("Authorization", format!("Bearer {token}"))
-            .json(&request)
+            .header("Authorization", format!("Bearer {token}"));
+
+        match device_token {
+            Some(device_token) => {
+                let (name, value) =
+                    crate::transfer::auth::encode_presentation_header(device_token);
+                request = request.header(name, value);
+            }
+
+            None => tracing::warn!(
+                transfer_id,
+                "no sender auth token present; receiver may reject"
+            ),
+        }
+
+        let response = request
+            .json(&request_body)
             .timeout(crate::transfer::constants::OPEN_TIMEOUT)
             .send()
             .await?;

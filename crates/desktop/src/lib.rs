@@ -61,7 +61,8 @@ use commands::auth::{
 
 use commands::transfer_commands::{
     build_transport_manifest, cancel_received_transfer, cancel_transfer, get_transfer_status,
-    open_received_file, pause_transfer, received_chunk_count, resume_transfer, start_transfer,
+    open_received_file, pause_transfer, received_chunk_count, resume_transfer,
+    set_transfer_auth_expectations, start_transfer,
 };
 
 #[cfg(feature = "enable-updater")]
@@ -494,6 +495,7 @@ pub fn run() {
             cancel_transfer,
             cancel_received_transfer,
             received_chunk_count,
+            set_transfer_auth_expectations,
             get_transfer_status,
             open_received_file,
             save_tunnel_hostname,

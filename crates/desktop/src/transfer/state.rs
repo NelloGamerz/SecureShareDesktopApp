@@ -123,6 +123,12 @@ pub struct UploadState {
     /// transfer nobody has asked to describe — a receiver that is told nothing
     /// checks nothing, which is what an old one expects.
     pub expected: std::sync::Mutex<Option<ExpectedTransfer>>,
+    /// The device-auth JWT the backend minted for this transfer.
+    ///
+    /// Presented on the direct handshake and overwritten, never appended, when a
+    /// resume arrives with a fresh one. Kept out of the state file: it is a
+    /// short-lived credential, like [`TransferCredentials::auth_token`].
+    pub sender_auth_token: std::sync::Mutex<Option<String>>,
     /// The modification stamps a freshly computed digest plan was made against.
     ///
     /// [`Self::files`] carries the stamps the initial scan recorded. When a
@@ -288,6 +294,31 @@ impl UploadState {
     /// Replace both secrets, as a re-established session does.
     pub fn set_credentials(&self, credentials: TransferCredentials) {
         *self.credentials.lock().expect("credentials lock poisoned") = credentials;
+    }
+
+    /// The device-auth token presented on the direct handshake, if one was
+    /// issued for this transfer.
+    pub fn sender_auth_token(&self) -> Option<String> {
+        self.sender_auth_token
+            .lock()
+            .expect("sender auth token lock poisoned")
+            .clone()
+    }
+
+    /// Replace the device-auth token, as a resume with a fresh one does.
+    ///
+    /// Returns whether a token was already present, so the caller can log the
+    /// replacement. Never appends: a transfer presents exactly one token.
+    pub fn set_sender_auth_token(&self, token: Option<String>) -> bool {
+        let mut held = self
+            .sender_auth_token
+            .lock()
+            .expect("sender auth token lock poisoned");
+
+        let had = held.is_some();
+        *held = token;
+
+        had
     }
 
     /// What this transfer's files are supposed to hash to, if it has been worked
@@ -487,6 +518,7 @@ mod tests {
         Arc::new(UploadState {
             transfer_id: "t-1".into(),
             credentials: Mutex::new(TransferCredentials::default()),
+            sender_auth_token: Mutex::new(None),
             endpoint: "https://receiver.example".into(),
             network_type: ConnectionType::Lan,
             files: vec![FileInfo {

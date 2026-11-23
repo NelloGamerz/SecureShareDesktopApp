@@ -602,6 +602,7 @@ mod tests {
         Arc::new(UploadState {
             transfer_id: "t-scheduler".into(),
             credentials: std::sync::Mutex::new(TransferCredentials::default()),
+            sender_auth_token: std::sync::Mutex::new(None),
             endpoint: "receiver.invalid".into(),
             network_type: ConnectionType::Lan,
             files: Vec::new(),

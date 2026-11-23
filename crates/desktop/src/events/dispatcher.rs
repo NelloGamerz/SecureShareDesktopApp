@@ -132,6 +132,7 @@ impl EventDispatcher {
                 max_retries,
                 // Renamed so it does not shadow the module of the same name.
                 transport_manifest: raw_manifest,
+                auth_token: sender_auth_token,
             } => {
                 /*
                  * The manifest is optional. Parsing is deliberately separate
@@ -191,6 +192,7 @@ impl EventDispatcher {
                     endpoint,
                     fallback_endpoint,
                     auth_token: String::new(),
+                    sender_auth_token,
                     // file_paths,
                     chunk_size,
                     concurrency,

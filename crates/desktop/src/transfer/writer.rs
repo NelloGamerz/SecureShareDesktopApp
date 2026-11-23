@@ -1,6 +1,7 @@
 use crate::{
     models::{progress, transfer::TransferStatus},
     transfer::{
+        auth,
         chunk_sink, cleanup,
         compression::{self, ChunkEncoding},
         constants::{MAX_CHUNK_BYTES_HEADER, MAX_CHUNK_SIZE},
@@ -22,6 +23,8 @@ use axum::{
 };
 use tauri::Manager as _;
 use tauri_plugin_store::StoreExt;
+
+use crate::transfer::auth::PublicKeyStore as _;
 
 use crate::services::keyring_service::KeyringService;
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -139,6 +142,19 @@ impl ReceiverHost for TauriReceiverHost {
     }
 }
 
+/// What the receiver must verify about the sender on the next direct handshake.
+#[derive(Debug, Clone)]
+pub struct AuthExpectations {
+    /// The sender's device id, as the backend named it.
+    pub expected_sender_device_id: uuid::Uuid,
+    /// This receiver's own device id, from the same response.
+    pub receiver_device_id: uuid::Uuid,
+    /// Which of the backend's signing keys minted the token.
+    pub server_key_id: String,
+    /// The backend's issuer, read from the app's `server_issuer` config.
+    pub expected_issuer: String,
+}
+
 #[derive(Clone)]
 pub struct ReceiverState {
     /// The machine the receiver is running on: where files go, whether there is
@@ -172,6 +188,17 @@ pub struct ReceiverState {
     /// `crate::transfer::chunk_sink`, which is the only thing that takes it.
     pub writers: Arc<tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     pub keys: std::sync::Arc<tokio::sync::RwLock<std::collections::HashMap<String, [u8; 32]>>>,
+    /// What the backend said to hold this transfer's sender to, keyed by
+    /// transfer id.
+    ///
+    /// Written when the webview reports the ACCEPT/RESUME response, read at the
+    /// direct handshake. An id with no entry predates device auth (or was
+    /// accepted by an old backend), which is why the handshake proceeds without
+    /// it rather than refusing an installed peer.
+    pub auth_expectations: Arc<std::sync::Mutex<HashMap<String, AuthExpectations>>>,
+    /// The backend's signing keys, by `serverKeyId`. Populated alongside the
+    /// expectations; a key id that is never registered fails the transfer.
+    pub server_keys: Arc<auth::MemoryPublicKeyStore>,
 
     pub downloads: Arc<tokio::sync::RwLock<HashMap<String, Arc<DownloadState>>>>,
     /// Which chunks each transfer has actually completed, keyed by transfer id.
@@ -263,6 +290,8 @@ impl ReceiverState {
             staging_root,
             writers: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             keys: std::sync::Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
+            auth_expectations: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            server_keys: Arc::new(auth::MemoryPublicKeyStore::new()),
             downloads: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             manifests: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             refused: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
@@ -272,6 +301,51 @@ impl ReceiverState {
             compactions: Arc::new(std::sync::Mutex::new(HashMap::new())),
             manifest_stats: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Record what the backend expects of this transfer's sender, and register
+    /// the key that must have signed the sender's token.
+    ///
+    /// Called when the webview reports the ACCEPT/RESUME response. The PEM is
+    /// the key source injected at runtime; nothing is compiled in. A transfer
+    /// whose key id is never registered fails its handshake rather than falling
+    /// back to unauthenticated.
+    pub fn set_auth_expectations(
+        &self,
+        transfer_id: String,
+        expected_sender_device_id: uuid::Uuid,
+        receiver_device_id: uuid::Uuid,
+        server_key_id: String,
+        expected_issuer: String,
+        server_public_key_pem: &str,
+    ) -> Result<(), String> {
+        let public_key =
+            auth::PublicKey::from_pem(server_public_key_pem).map_err(|error| error.to_string())?;
+
+        self.server_keys.insert(server_key_id.clone(), public_key);
+        self.auth_expectations
+            .lock()
+            .expect("receiver auth expectations map poisoned")
+            .insert(
+                transfer_id,
+                AuthExpectations {
+                    expected_sender_device_id,
+                    receiver_device_id,
+                    server_key_id,
+                    expected_issuer,
+                },
+            );
+
+        Ok(())
+    }
+
+    /// The expectations recorded for `transfer_id`, if the backend provided any.
+    pub fn auth_expectations_for(&self, transfer_id: &str) -> Option<AuthExpectations> {
+        self.auth_expectations
+            .lock()
+            .expect("receiver auth expectations map poisoned")
+            .get(transfer_id)
+            .cloned()
     }
 
     /// The counter of requests currently inside `receive` for this transfer.
@@ -526,6 +600,10 @@ impl ReceiverState {
         self.manifest_stats
             .lock()
             .expect("receiver manifest-stats map poisoned")
+            .remove(transfer_id);
+        self.auth_expectations
+            .lock()
+            .expect("receiver auth expectations map poisoned")
             .remove(transfer_id);
     }
 
@@ -855,6 +933,80 @@ pub async fn start_transfer(
         transfer_id = %request.transfer_id,
         "authorization header present"
     );
+
+    /*
+     * Device auth. The sender must prove, offline, that the backend minted this
+     * transfer's token for it. With no recorded expectations — an old backend,
+     * or a transfer accepted before this feature — the session proceeds as
+     * before. With expectations, a bad or absent token ends the session before
+     * a single file byte is read.
+     */
+    match state.auth_expectations_for(&request.transfer_id) {
+        None => tracing::warn!(
+            transfer_id = %request.transfer_id,
+            "server did not provide auth expectations; proceeding without device auth"
+        ),
+
+        Some(expected) => {
+            let presented = headers
+                .get(auth::DEVICE_AUTH_HEADER)
+                .and_then(|value| value.to_str().ok())
+                .and_then(auth::presented_bearer);
+
+            let verified = (|| {
+                let token = presented.ok_or_else(|| {
+                    auth::AuthError::Decode("missing device auth header".into())
+                })?;
+                let public_key = state
+                    .server_keys
+                    .public_key(&expected.server_key_id)
+                    .ok_or_else(|| {
+                        auth::AuthError::Decode(format!(
+                            "unknown server key id {}",
+                            expected.server_key_id
+                        ))
+                    })?;
+                let transfer_id =
+                    uuid::Uuid::parse_str(&request.transfer_id).map_err(|error| {
+                        auth::AuthError::Decode(format!("transfer id: {error}"))
+                    })?;
+
+                auth::verify_sender_token(
+                    token,
+                    &public_key,
+                    &auth::VerifyExpectations {
+                        transfer_id,
+                        expected_sender_device_id: expected.expected_sender_device_id,
+                        my_receiver_device_id: expected.receiver_device_id,
+                        expected_issuer: &expected.expected_issuer,
+                        expected_purpose: auth::DEVICE_AUTH_PURPOSE,
+                    },
+                )
+            })();
+
+            match verified {
+                Ok(claims) => tracing::info!(
+                    transfer_id = %request.transfer_id,
+                    sender_device = %claims.sender_device_id,
+                    "sender device authenticated"
+                ),
+
+                Err(error) => {
+                    tracing::warn!(
+                        transfer_id = %request.transfer_id,
+                        peer = "direct",
+                        %error,
+                        "sender device authentication FAILED"
+                    );
+
+                    return Err((
+                        StatusCode::UNAUTHORIZED,
+                        TransferError::SenderAuthenticationFailed(error).to_string(),
+                    ));
+                }
+            }
+        }
+    }
 
     /*
      * A session is the sender asking again. Whatever it was refused before, this

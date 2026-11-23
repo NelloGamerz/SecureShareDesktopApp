@@ -53,5 +53,13 @@ pub enum TransferError {
         expected: String,
         actual: String,
     },
+    /// The sender could not prove, offline, that it is the device the backend
+    /// named for this transfer.
+    ///
+    /// Its own variant so the receiver can refuse the session before any file
+    /// byte is read, and so the UI can say "could not verify sender device"
+    /// instead of a generic transfer failure.
+    #[error("sender authentication failed: {0}")]
+    SenderAuthenticationFailed(#[from] crate::transfer::auth::AuthError),
 }
 pub type Result<T> = std::result::Result<T, TransferError>;

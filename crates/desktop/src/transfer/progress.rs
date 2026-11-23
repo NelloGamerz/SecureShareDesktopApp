@@ -65,6 +65,7 @@ mod tests {
         UploadState {
             transfer_id: "t-1".into(),
             credentials: Mutex::new(TransferCredentials::default()),
+            sender_auth_token: Mutex::new(None),
             endpoint: "https://receiver.example".into(),
             network_type: ConnectionType::Lan,
             files,

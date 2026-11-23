@@ -71,6 +71,11 @@ x25519-dalek = { version = "2", features = ["static_secrets"] }
 zeroize = "1"
 hkdf = "0.12"
 hex = "0.4"
+# RS256 verification of the server-minted device-auth token. `sha2` is the
+# digest `VerifyingKey::<Sha256>` is built with; enabling it here turns on the
+# `oid` feature that key type requires.
+rsa = { version = "0.9", features = ["sha2"] }
+uuid = { version = "1", features = ["serde"] }
 tauri-plugin-os = "2"
 tauri-plugin-device = "1"
 sysinfo = "0.37"

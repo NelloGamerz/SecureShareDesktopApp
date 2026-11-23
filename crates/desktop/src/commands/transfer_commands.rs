@@ -80,6 +80,38 @@ pub async fn build_transport_manifest() -> serde_json::Value {
     crate::transfer::transport_manifest::build_manifest().await
 }
 
+/// Records the device-auth expectations the backend returned with a transfer's
+/// ACCEPT or RESUME response.
+///
+/// The webview reads `expectedSenderDeviceId`, `serverKeyId` and the issuer from
+/// that response and hands them here; `server_public_key_pem` is the runtime key
+/// source, so nothing is compiled in. An unknown key id fails the handshake
+/// rather than accepting an unverified peer.
+#[tauri::command]
+pub fn set_transfer_auth_expectations(
+    receiver: State<'_, crate::transfer::writer::ReceiverState>,
+    transfer_id: String,
+    expected_sender_device_id: String,
+    receiver_device_id: String,
+    server_key_id: String,
+    server_issuer: String,
+    server_public_key_pem: String,
+) -> std::result::Result<(), String> {
+    let expected_sender_device_id = uuid::Uuid::parse_str(&expected_sender_device_id)
+        .map_err(|error| format!("invalid expectedSenderDeviceId: {error}"))?;
+    let receiver_device_id = uuid::Uuid::parse_str(&receiver_device_id)
+        .map_err(|error| format!("invalid receiver device id: {error}"))?;
+
+    receiver.set_auth_expectations(
+        transfer_id,
+        expected_sender_device_id,
+        receiver_device_id,
+        server_key_id,
+        server_issuer,
+        &server_public_key_pem,
+    )
+}
+
 #[tauri::command]
 pub fn get_transfer_status(
     manager: State<'_, Arc<UploadManager>>,

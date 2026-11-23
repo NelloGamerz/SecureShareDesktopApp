@@ -1,4 +1,9 @@
 pub mod atomic_file;
+/// Offline verification of the server-minted device-to-device transfer token.
+///
+/// The sender presents it on the direct-connection handshake; the receiver
+/// checks it against the backend's public key without calling the backend.
+pub mod auth;
 /// The durable chunk-write core, shared by the v1 HTTP handler and the v2
 /// framed session. One implementation of the write order, so the two protocols
 /// cannot drift apart on it.

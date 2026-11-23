@@ -36,6 +36,11 @@ pub struct TransferMetadata {
     #[serde(default)]
     pub fallback_endpoint: Option<String>,
     pub auth_token: String,
+    /// The device-auth JWT the backend minted for this transfer, presented on
+    /// the direct handshake so the receiver can verify the sender offline.
+    /// Absent from an old backend.
+    #[serde(default, rename = "senderAuthToken")]
+    pub sender_auth_token: Option<String>,
     // pub file_paths: Vec<String>,
     pub chunk_size: Option<usize>,
     pub concurrency: Option<usize>,
