@@ -48,6 +48,8 @@ mod tests {
             received_chunks: AtomicU64::new(0),
             paused: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
+            refused: AtomicBool::new(false),
+            dirs_created: Mutex::new(std::collections::HashSet::new()),
             started_at: std::time::Instant::now(),
             last_activity: Mutex::new(std::time::Instant::now()),
             status: Mutex::new(TransferStatus::Downloading),

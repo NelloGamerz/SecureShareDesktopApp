@@ -43,6 +43,14 @@ pub mod wire {
     pub use crate::transfer::frame;
 }
 
+/// The headless loopback benchmark, exposed for `examples/loopback.rs`.
+///
+/// An example is a separate crate and cannot reach the private modules, so the
+/// driver lives in the library and the example only parses arguments and prints
+/// the result. Nothing in the application calls this.
+#[doc(hidden)]
+pub mod bench;
+
 use services::local_transfer_file_service::LocalTransferFileService;
 use sqlx::sqlite::SqlitePoolOptions;
 
@@ -61,8 +69,8 @@ use commands::auth::{
 
 use commands::transfer_commands::{
     build_transport_manifest, cancel_received_transfer, cancel_transfer, get_transfer_status,
-    open_received_file, pause_transfer, received_chunk_count, resume_transfer,
-    set_transfer_auth_expectations, start_transfer,
+    interrupted_transfers, open_received_file, pause_transfer, received_chunk_count,
+    resume_transfer, set_transfer_auth_expectations, start_transfer,
 };
 
 #[cfg(feature = "enable-updater")]
@@ -122,6 +130,8 @@ pub fn run() {
 
             LogBuilder::default()
                 .level(level)
+                // tungstenite traces every frame (including PING/PONG) at Trace.
+                .level_for("tungstenite", log::LevelFilter::Debug)
                 .targets([
                     // Log file
                     Target::new(TargetKind::LogDir {
@@ -363,8 +373,14 @@ pub fn run() {
             let watchdog_dispatcher = Arc::clone(&cancel_dispatcher);
 
             tauri::async_runtime::spawn(async move {
-                let address =
-                    std::net::SocketAddr::from(([0, 0, 0, 0], transfer::constants::RECEIVER_PORT));
+                // Overridable so a benchmark or a second instance can coexist
+                // with an installed one; the shipped value is the default.
+                let port = std::env::var("VILSEND_RECEIVER_PORT")
+                    .ok()
+                    .and_then(|value| value.trim().parse::<u16>().ok())
+                    .unwrap_or(transfer::constants::RECEIVER_PORT);
+
+                let address = std::net::SocketAddr::from(([0, 0, 0, 0], port));
 
                 match tokio::net::TcpListener::bind(address).await {
                     Ok(listener) => {
@@ -495,6 +511,7 @@ pub fn run() {
             cancel_transfer,
             cancel_received_transfer,
             received_chunk_count,
+            interrupted_transfers,
             set_transfer_auth_expectations,
             get_transfer_status,
             open_received_file,

@@ -62,10 +62,15 @@ pub const RECEIVER_PORT: u16 = 7878;
 /// treats it as interrupted.
 ///
 /// Silence is the only signal a receiver has that the sender is gone: there is
-/// no session-close request in the protocol. The window is generous because a
-/// large chunk on a slow link takes real time to encrypt, send and write —
-/// marking that interrupted would fight the transfer it is meant to protect.
-pub const DOWNLOAD_STALL_TIMEOUT: Duration = Duration::from_secs(120);
+/// no session-close request in the protocol. The window still has to fit a
+/// chunk on a slow link — marking a live transfer interrupted would remove its
+/// state and answer the next chunk `404`, failing a transfer that was fine.
+///
+/// 60 s: a planned chunk is at most 512 KiB, and with the sender's default of
+/// 16 in flight there is activity every few seconds even on a very slow link.
+/// A legacy sender streaming one huge chunk at a time on a link below 170 KiB/s
+/// could exceed it; those are the only transfers this can cut short.
+pub const DOWNLOAD_STALL_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// How often the receiver looks for stalled downloads.
-pub const DOWNLOAD_STALL_CHECK_INTERVAL: Duration = Duration::from_secs(15);
+pub const DOWNLOAD_STALL_CHECK_INTERVAL: Duration = Duration::from_secs(10);

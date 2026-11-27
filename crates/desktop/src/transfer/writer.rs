@@ -214,24 +214,11 @@ pub struct ReceiverState {
     /// as [`ReceiverState::writers`], for the same reason.
     pub manifests:
         Arc<tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<manifest::Manifest>>>>>,
-    /// Transfers whose assembly has been refused since the session began.
-    ///
-    /// Set when an assembly attempt drops a chunk — the file is not the one the
-    /// sender described, or a chunk no longer verifies — and cleared when the
-    /// sender opens a session, which is the moment it has asked what is held and
-    /// is about to send exactly that. While it is set, chunk requests for the
-    /// transfer are refused; see the top of [`receive`].
-    ///
-    /// It only has to outlive the sender's retries, which it does. A receiver
-    /// restart inside that window would lose it, and also lose the transfer key
-    /// the sender's retries are being encrypted with — so the retry fails either
-    /// way, and the resume that follows asks again.
-    pub refused: Arc<tokio::sync::Mutex<HashSet<String>>>,
     /// One journal batcher per transfer. Created on the first chunk and stopped
     /// when the transfer is forgotten; it batches journal fsyncs across chunks.
     pub journals: Arc<tokio::sync::Mutex<HashMap<String, Arc<manifest::JournalWriter>>>>,
     /// Chunk writes in progress, so a duplicate of the same chunk waits for the
-    /// one already writing it instead of writing and fsyncing it twice.
+    /// one already writing it instead of writing it twice.
     ///
     /// Keyed by (transfer, file, index); the value is the waiters a completed
     /// attempt resolves, `Ok` for durable and `Err` for "you may try again".
@@ -242,6 +229,29 @@ pub struct ReceiverState {
     compactions: Arc<std::sync::Mutex<HashMap<String, Arc<CompactionStats>>>>,
     /// How long this transfer's manifest lookups/inserts took, for the headers.
     manifest_stats: Arc<std::sync::Mutex<HashMap<String, Arc<ManifestStats>>>>,
+    /// Transfers this receiver stopped because the sender went silent, and
+    /// that have not been resumed since.
+    ///
+    /// The control plane keeps a receiver's transfer at `ACCEPTED`, so a list
+    /// refetch (or a restart) would otherwise lose the interruption this device
+    /// saw. Persisted next to the staged parts and read by the webview, which
+    /// merges it over the fetched list.
+    interrupted: Arc<tokio::sync::Mutex<HashSet<String>>>,
+}
+
+/// Where [`ReceiverState::interrupted`] is persisted, under the receiver root.
+const INTERRUPTED_STATE_FILE: &str = "interrupted.json";
+
+/// The interrupted set a previous run left behind.
+///
+/// A missing or unreadable file means "nothing known interrupted": the transfer
+/// itself is untouched, and the worst case is the pre-persistence behaviour.
+fn load_interrupted(root: &Path) -> HashSet<String> {
+    std::fs::read_to_string(root.join(INTERRUPTED_STATE_FILE))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+        .map(|ids| ids.into_iter().collect())
+        .unwrap_or_default()
 }
 
 /// Per-transfer manifest lookup timings.
@@ -283,6 +293,8 @@ impl ReceiverState {
             .map(|downloads| downloads.join(".vilsend"))
             .unwrap_or_else(|| root.clone());
 
+        let interrupted = load_interrupted(&root);
+
         Self {
             host,
             events,
@@ -294,12 +306,69 @@ impl ReceiverState {
             server_keys: Arc::new(auth::MemoryPublicKeyStore::new()),
             downloads: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             manifests: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
-            refused: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
             journals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             in_flight: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             recv_inflight: Arc::new(std::sync::Mutex::new(HashMap::new())),
             compactions: Arc::new(std::sync::Mutex::new(HashMap::new())),
             manifest_stats: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            interrupted: Arc::new(tokio::sync::Mutex::new(interrupted)),
+        }
+    }
+
+    /// Remember that this receiver stopped a transfer, and persist it.
+    ///
+    /// Called by the stall watchdog. The control plane keeps showing the
+    /// transfer as accepted, so this is what keeps the interruption visible
+    /// after a refetch or a restart.
+    async fn mark_interrupted(&self, transfer_id: &str) {
+        let mut interrupted = self.interrupted.lock().await;
+
+        if interrupted.insert(transfer_id.to_owned()) {
+            Self::persist_interrupted(&self.root, &interrupted).await;
+        }
+    }
+
+    /// Forget a transfer's interruption: it was resumed, cancelled or swept.
+    async fn clear_interrupted(&self, transfer_id: &str) {
+        let mut interrupted = self.interrupted.lock().await;
+
+        if interrupted.remove(transfer_id) {
+            Self::persist_interrupted(&self.root, &interrupted).await;
+        }
+    }
+
+    /// Transfers this receiver interrupted and has not seen resumed.
+    ///
+    /// The webview merges this over the fetched list, because the control
+    /// plane's status does not carry the interruption.
+    pub async fn interrupted_transfers(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self.interrupted.lock().await.iter().cloned().collect();
+
+        ids.sort();
+
+        ids
+    }
+
+    /// Write the interrupted set, best effort: a failure costs the overlay for
+    /// this run, never the transfer's staged parts.
+    async fn persist_interrupted(root: &Path, ids: &HashSet<String>) {
+        let mut sorted: Vec<&String> = ids.iter().collect();
+        sorted.sort();
+
+        let Ok(bytes) = serde_json::to_vec(&sorted) else {
+            return;
+        };
+
+        if let Err(error) = tokio::fs::create_dir_all(root).await {
+            tracing::warn!(%error, "could not create the receiver root for interrupted state");
+            return;
+        }
+
+        if let Err(error) =
+            crate::transfer::atomic_file::write_atomic(&root.join(INTERRUPTED_STATE_FILE), &bytes)
+                .await
+        {
+            tracing::warn!(%error, "could not record interrupted transfers");
         }
     }
 
@@ -580,9 +649,9 @@ impl ReceiverState {
     pub(crate) async fn forget_transfer(&self, transfer_id: &str) {
         self.writers.lock().await.remove(transfer_id);
 
-        // Flush anything still buffered and stop the batcher. At this point the
-        // transfer is delivered or cancelled, so there are no unacknowledged
-        // chunks whose flush is still owed.
+        // Flush anything still buffered and stop the batcher. A delivered
+        // transfer folded those entries into its manifest; a cancelled one has
+        // its staging directory removed, so a lost record costs nothing.
         let journal = { self.journals.lock().await.remove(transfer_id) };
 
         if let Some(journal) = journal {
@@ -681,6 +750,9 @@ impl ReceiverState {
         self.forget_transfer(transfer_id).await;
         self.forget_manifest(transfer_id).await;
 
+        // A cancelled transfer is not a resumable interruption any more.
+        self.clear_interrupted(transfer_id).await;
+
         let removed = cleanup::remove_transfer(&self.staging_root, transfer_id).await?;
 
         tracing::info!(
@@ -746,6 +818,8 @@ impl ReceiverState {
 
             *download.status.lock().expect("download status poisoned") =
                 TransferStatus::Interrupted;
+
+            self.mark_interrupted(&download.transfer_id).await;
 
             self.events.emit(DomainEvent::TransferInterrupted {
                 progress: progress::make_download(&download),
@@ -1013,7 +1087,9 @@ pub async fn start_transfer(
      * session starts from what the receiver actually holds — which is what the
      * sender is about to ask for and re-send.
      */
-    state.refused.lock().await.remove(&request.transfer_id);
+    if let Some(download) = state.downloads.read().await.get(&request.transfer_id) {
+        download.refused.store(false, Ordering::Relaxed);
+    }
 
     /*
      * Decode sender ephemeral public key
@@ -1071,6 +1147,8 @@ pub async fn start_transfer(
             received_chunks: AtomicU64::new(0),
             paused: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
+            refused: AtomicBool::new(false),
+            dirs_created: Mutex::new(HashSet::new()),
             started_at: std::time::Instant::now(),
             last_activity: Mutex::new(std::time::Instant::now()),
             status: Mutex::new(TransferStatus::Failed),
@@ -1132,6 +1210,8 @@ pub async fn start_transfer(
             received_chunks: AtomicU64::new(0),
             paused: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
+            refused: AtomicBool::new(false),
+            dirs_created: Mutex::new(HashSet::new()),
             started_at: std::time::Instant::now(),
             last_activity: Mutex::new(std::time::Instant::now()),
             status: Mutex::new(TransferStatus::Failed),
@@ -1336,6 +1416,9 @@ pub async fn start_transfer(
         paused: AtomicBool::new(false),
         cancelled: AtomicBool::new(false),
 
+        refused: AtomicBool::new(false),
+        dirs_created: Mutex::new(HashSet::new()),
+
         started_at: std::time::Instant::now(),
 
         last_activity: Mutex::new(std::time::Instant::now()),
@@ -1363,6 +1446,10 @@ pub async fn start_transfer(
         .write()
         .await
         .insert(request.transfer_id.clone(), download.clone());
+
+    // A new session (a first start or a resume) supersedes an interruption this
+    // receiver recorded; the transfer is live again.
+    state.clear_interrupted(&request.transfer_id).await;
 
     chunk_sink::write_network_report(&state, &download, TransferStatus::Pending, true).await;
 
@@ -1517,28 +1604,6 @@ pub async fn receive(
         "chunk metadata parsed"
     );
 
-    /*
-     * A transfer whose assembly was refused does not take chunks until the
-     * sender has been told and has come back for the ones that are missing.
-     *
-     * The sender counts a chunk as delivered when this handler answers `200`,
-     * and it finishes the transfer when its queue drains. Once something has
-     * been discarded, answering the *next* chunk — the retry of some other one,
-     * which is exactly what the sender does after a failure — would let that
-     * queue drain and the sender report a file as delivered that the receiver
-     * refused to assemble. Refusing everything until a new session says so is
-     * what keeps the two sides telling the same story.
-     */
-    if state.refused.lock().await.contains(&transfer) {
-        return Err((
-            StatusCode::CONFLICT,
-            format!(
-                "{transfer} cannot be assembled as it stands; open a session to \
-                 resume it and send the chunks that are missing"
-            ),
-        ));
-    }
-
     if total == 0 {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -1617,6 +1682,31 @@ pub async fn receive(
             }
         }
     };
+
+    /*
+     * A transfer whose assembly was refused does not take chunks until the
+     * sender has been told and has come back for the ones that are missing.
+     *
+     * The sender counts a chunk as delivered when this handler answers `200`,
+     * and it finishes the transfer when its queue drains. Once something has
+     * been discarded, answering the *next* chunk — the retry of some other one,
+     * which is exactly what the sender does after a failure — would let that
+     * queue drain and the sender report a file as delivered that the receiver
+     * refused to assemble. Refusing everything until a new session says so is
+     * what keeps the two sides telling the same story.
+     *
+     * An atomic on the download state, not a lock on a process-wide set: every
+     * chunk of every transfer used to take that lock to read one boolean.
+     */
+    if download.refused.load(Ordering::Relaxed) {
+        return Err((
+            StatusCode::CONFLICT,
+            format!(
+                "{transfer} cannot be assembled as it stands; open a session to \
+                 resume it and send the chunks that are missing"
+            ),
+        ));
+    }
 
     /*
      * A chunk arriving is the proof the sender is still there; the stall
@@ -1808,24 +1898,19 @@ pub async fn receive(
      *
      * One implementation of the write order is what keeps the two protocols
      * from drifting apart on the one property that matters: a chunk is counted
-     * only once its bytes are fsynced, and its manifest entry is written only
+     * only once its bytes are written, and its manifest entry is recorded only
      * after them.
      */
-    let sink_timings = match chunk_sink::accept(
-        &state,
-        &download,
-        &transfer,
-        &file,
-        index,
-        total,
-        plaintext,
+    let (sink_timings, file_complete) = match chunk_sink::accept(
+        &state, &download, &transfer, &file, index, total, plaintext,
     )
     .await
     {
         Ok((
             chunk_sink::Accepted::Stored | chunk_sink::Accepted::AlreadyPresent,
             timings,
-        )) => timings,
+            file_complete,
+        )) => (timings, file_complete),
 
         Err(chunk_sink::SinkError::Cancelled(_)) => {
             return Err((StatusCode::CONFLICT, "transfer cancelled".into()));
@@ -1846,7 +1931,19 @@ pub async fn receive(
         }
     };
 
-    match chunk_sink::finish(&state, &download, &transfer, &file, total, &relative).await {
+    /*
+     * Only the chunk that completes the file can produce anything but
+     * `Incomplete`, and `finish` takes the transfer lock. Every other chunk
+     * answers without that lock, so a burst of finishing chunks no longer
+     * queues behind one another on a transfer they have nothing left to do to.
+     */
+    let completion = if file_complete {
+        chunk_sink::finish(&state, &download, &transfer, &file, total, &relative).await
+    } else {
+        Ok(chunk_sink::Completion::Incomplete)
+    };
+
+    match completion {
         Ok(chunk_sink::Completion::Incomplete | chunk_sink::Completion::Published) => {}
 
         /*
@@ -1921,12 +2018,34 @@ pub async fn receive(
         "chunk processing complete"
     );
 
-    /*
-     * Additive response headers: where the durability step went, in whole
-     * milliseconds. An installed sender ignores them; this build's sender
-     * turns them into `chunk_breakdown.recv_*` and says how much of its `http`
-     * time they explain.
-     */
+    Ok((
+        StatusCode::OK,
+        chunk_telemetry_headers(&state, &download, &transfer, sink_timings).await,
+    ))
+}
+
+/// The additive headers on a chunk `200`: where the durability step went, the
+/// receiver's live counters, and how much of the sender's `http` time they
+/// explain. An installed sender ignores them.
+///
+/// Telemetry only, and not free: building them costs a manifest lock and ~20
+/// header allocations. They are therefore sampled — the first chunk of a
+/// transfer, then every [`TELEMETRY_SAMPLE_EVERY`] — so the report keeps a
+/// representative series while the steady-state ACK does not pay for it.
+const TELEMETRY_SAMPLE_EVERY: u64 = 8;
+
+async fn chunk_telemetry_headers(
+    state: &ReceiverState,
+    download: &DownloadState,
+    transfer: &str,
+    sink_timings: chunk_sink::SinkTimings,
+) -> HeaderMap {
+    let received = download.received_chunks.load(Ordering::Relaxed);
+
+    if received > 1 && !received.is_multiple_of(TELEMETRY_SAMPLE_EVERY) {
+        return HeaderMap::new();
+    }
+
     let mut response_headers = HeaderMap::new();
 
     /*
@@ -1936,20 +2055,20 @@ pub async fn receive(
      */
     let (journal_flushes, journal_entries) = download.report.journal_totals();
 
-    let compaction = state.compaction_stats(&transfer);
+    let compaction = state.compaction_stats(transfer);
 
     /*
      * The in-memory manifest, as the sender's time series sees it: how many
      * chunks it holds, what it costs, and how fast a lookup is.
      */
     let (manifest_chunks, manifest_memory) = {
-        let handle = state.manifest_handle(&transfer).await;
+        let handle = state.manifest_handle(transfer).await;
         let record = handle.lock().await;
 
         (record.chunk_count(), record.memory_estimate())
     };
 
-    let lookups = state.manifest_lookup_summary(&transfer);
+    let lookups = state.manifest_lookup_summary(transfer);
     let microseconds = |millis: Option<f64>| millis.map(|ms| (ms * 1000.0).round() as u64);
 
     let recv_counters = [
@@ -1988,13 +2107,13 @@ pub async fn receive(
         (
             crate::transfer::http_client::INFLIGHT_HEADER,
             state
-                .chunk_inflight_counter(&transfer)
+                .chunk_inflight_counter(transfer)
                 .load(Ordering::Relaxed)
                 .to_string(),
         ),
         (
             crate::transfer::http_client::JOURNAL_PENDING_HEADER,
-            state.journal_pending(&transfer).await.to_string(),
+            state.journal_pending(transfer).await.to_string(),
         ),
         (
             crate::transfer::http_client::PART_FILES_HEADER,
@@ -2043,7 +2162,7 @@ pub async fn receive(
         }
     }
 
-    Ok((StatusCode::OK, response_headers))
+    response_headers
 }
 
 pub async fn get_public_key(
@@ -2536,6 +2655,7 @@ pub async fn run_cleanup(state: ReceiverState, ttl: Duration, interval: Duration
             // leave a task behind for the life of the process.
             for id in &removed {
                 state.forget_transfer(id).await;
+                state.clear_interrupted(id).await;
             }
         }
 
@@ -3232,5 +3352,60 @@ mod tests {
             .expect("a transfer with a manifest is known");
 
         assert!(report.files.is_empty());
+    }
+
+    /// The receiver's own interruption has to outlive a refetch and a restart:
+    /// the control plane keeps the transfer at its old status, so this set is
+    /// what puts it back in the list.
+    #[tokio::test]
+    async fn an_interrupted_transfer_is_remembered_across_a_restart() {
+        struct Host(PathBuf);
+
+        impl ReceiverHost for Host {
+            fn downloads_root(&self) -> Result<PathBuf, String> {
+                Ok(self.0.clone())
+            }
+
+            fn available_space(&self, _path: &Path) -> Result<u64, String> {
+                Ok(u64::MAX)
+            }
+
+            fn device_private_key(&self) -> Result<String, String> {
+                Ok(String::new())
+            }
+
+            fn device_public_key(&self) -> Result<String, String> {
+                Ok(String::new())
+            }
+        }
+
+        let scratch = TempDir::new();
+        let root = scratch.path().to_path_buf();
+
+        let state = ReceiverState::new(
+            Arc::new(Host(root.join("downloads"))),
+            Arc::new(vilsend_core::RecordingEventSink::new()),
+            root.clone(),
+        );
+
+        state.mark_interrupted("t-1").await;
+
+        assert_eq!(state.interrupted_transfers().await, vec!["t-1".to_owned()]);
+
+        let restarted = ReceiverState::new(
+            Arc::new(Host(root.join("downloads"))),
+            Arc::new(vilsend_core::RecordingEventSink::new()),
+            root,
+        );
+
+        assert_eq!(
+            restarted.interrupted_transfers().await,
+            vec!["t-1".to_owned()],
+            "a restart must not forget what the receiver stopped"
+        );
+
+        restarted.clear_interrupted("t-1").await;
+
+        assert!(restarted.interrupted_transfers().await.is_empty());
     }
 }

@@ -84,22 +84,61 @@ export interface TransfersPage {
   hasMore: boolean;
 }
 
+// Statuses the control plane treats as finished. A locally recorded
+// interruption must never override one of these.
+const FINISHED_STATUSES = new Set<TransferStatus>([
+  "COMPLETED",
+  "CANCELLED",
+  "FAILED",
+  "INTERRUPTED",
+]);
+
+/**
+ * Transfers this device stopped because the sender went silent.
+ *
+ * The control plane is not told to change the status, so a refetch or a
+ * refresh would otherwise show an interrupted transfer as ACCEPTED again and
+ * lose its Resume action.
+ */
+async function locallyInterrupted(): Promise<Set<string>> {
+  try {
+    return new Set(await invoke<string[]>("interrupted_transfers"));
+  } catch {
+    // An older build has no such command; the live event still covers it.
+    return new Set();
+  }
+}
+
 export async function getMyTransfers(cursor?: string): Promise<TransfersPage> {
   const { data } = await api.get<TransfersPage>("/transfers", {
     params: cursor ? { cursor } : undefined,
   });
 
-  const deviceIdentifier = await getDeviceIdentifier();
+  const [deviceIdentifier, interrupted] = await Promise.all([
+    getDeviceIdentifier(),
+    locallyInterrupted(),
+  ]);
 
   return {
     ...data,
-    items: data.items.map((transfer) => ({
-      ...transfer,
-
+    items: data.items.map((transfer) => {
       // The current device is the sender only when its stored identifier
       // matches the device the backend recorded as the sender.
-      sentByMe: transfer.senderDeviceId === deviceIdentifier,
-    })),
+      const sentByMe = transfer.senderDeviceId === deviceIdentifier;
+
+      return {
+        ...transfer,
+
+        sentByMe,
+
+        status:
+          !sentByMe &&
+          interrupted.has(transfer.id) &&
+          !FINISHED_STATUSES.has(transfer.status)
+            ? "INTERRUPTED"
+            : transfer.status,
+      };
+    }),
   };
 }
 

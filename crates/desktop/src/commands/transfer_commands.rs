@@ -69,6 +69,18 @@ pub async fn received_chunk_count(
     Ok(receiver.received_chunk_count(&transfer_id).await)
 }
 
+/// Transfers this receiver stopped because the sender went silent.
+///
+/// The control plane keeps them at their old status, so the webview merges this
+/// over the fetched list — otherwise a refresh would make an interrupted
+/// transfer look accepted again and lose its Resume action.
+#[tauri::command]
+pub async fn interrupted_transfers(
+    receiver: State<'_, crate::transfer::writer::ReceiverState>,
+) -> std::result::Result<Vec<String>, String> {
+    Ok(receiver.interrupted_transfers().await)
+}
+
 /// Probes this machine's transports for the accept request.
 ///
 /// Always returns a manifest, even when no transport is available: the backend

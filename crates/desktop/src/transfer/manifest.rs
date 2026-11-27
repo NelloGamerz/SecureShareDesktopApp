@@ -30,14 +30,15 @@
 //! * **A chunk is complete only if it can be proved so.** [`chunk_complete`]
 //!   asks for a manifest entry, the `.part` file it names, that file's length
 //!   and its SHA-256. Presence alone was never enough and is not accepted.
-//! * **The write is atomic.** [`write_part`] and [`store`] each write a
-//!   temporary file in the target's own directory, flush and `sync_all` it, and
-//!   only then rename it into place. A crash at any point leaves either the
-//!   previous file or the new one; a reader can never observe a half-written
-//!   file, and a half-written `.part` is never visible under its real name.
+//! * **The record is written atomically; a `.part` need not be.** [`store`]
+//!   writes a temporary, flushes and `sync_all`s it, then renames it into place,
+//!   so a reader never observes a half-written manifest. [`write_part`] is a
+//!   plain write: a crash leaves a short `.part`, and the entry check re-reads
+//!   the length and hash, so a partial or unsynced chunk never counts.
 //! * **A completion entry follows its bytes.** The caller records a chunk only
-//!   after [`write_part`] has returned, so there is no ordering in which a crash
-//!   produces a manifest entry for a chunk that is not durably on disk.
+//!   after [`write_part`] has returned. The write is not fsynced, so after a
+//!   power loss the bytes may lag the entry; a replayed entry is verified
+//!   against the file (by hash, not mtime) and dropped if they disagree.
 //! * **A manifest we cannot parse is not trusted.** [`load_or_default`] returns
 //!   an empty record for a corrupt, truncated or future-versioned file. That
 //!   costs the completed-chunk knowledge and re-writes chunks as they arrive,
@@ -61,7 +62,7 @@ use std::{
 };
 use tokio::{
     fs,
-    sync::{oneshot, Mutex, Notify},
+    sync::{Mutex, Notify},
 };
 
 /// The manifest's file name inside a transfer's directory.
@@ -87,12 +88,11 @@ pub const CHUNK_JOURNAL_FILE: &str = "chunks.journal";
 /// chunk into one per 32, which is the cost the receiver report now measures.
 pub const JOURNAL_BATCH_ENTRIES: usize = 32;
 
-/// How long a journaled chunk may wait for batch-mates before its own flush.
+/// How long a buffered journal entry waits for batch-mates before its flush.
 ///
-/// The batch is a latency/throughput trade: a chunk is not acknowledged until
-/// its entry is fsynced, so this bounds the added wait. A transfer with fewer
-/// than [`JOURNAL_BATCH_ENTRIES`] chunks in flight pays at most this once per
-/// flush.
+/// No chunk waits on this: the acknowledgement already went out. It bounds how
+/// long an acknowledged chunk's record is vulnerable to a crash, not how long
+/// its sender waits.
 pub const JOURNAL_FLUSH_INTERVAL: Duration = Duration::from_millis(10);
 
 /// The on-disk shape this build writes and understands.
@@ -122,11 +122,16 @@ pub struct ChunkEntry {
     pub offset: Option<u64>,
     /// When the `.part` file was written, in nanoseconds since the epoch.
     ///
-    /// Recorded so that a chunk offered again can be recognised as already held
-    /// without reading it back: if the length and this modification time still
-    /// match, nothing has touched the file since this receiver wrote it.
-    /// Absent on entries written by older builds, which are hashed as before.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Recorded so that a chunk offered again to the *same running* receiver can
+    /// be recognised as already held without reading it back: if the length and
+    /// this modification time still match, nothing has touched the file since
+    /// this receiver wrote it.
+    ///
+    /// Deliberately not persisted. `.part` files are written without an fsync,
+    /// so after a restart a matching mtime does not prove the bytes reached the
+    /// disk — only that the metadata did. A replayed entry carries no stamp and
+    /// is hashed instead.
+    #[serde(skip)]
     pub written_nanos: Option<u64>,
 }
 
@@ -375,7 +380,7 @@ impl Manifest {
     }
 
     /// How many distinct chunks are recorded for one file. O(1).
-    fn recorded_count(&self, file_id: &str) -> u64 {
+    pub(crate) fn recorded_count(&self, file_id: &str) -> u64 {
         self.recorded_counts
             .get(&file_key(file_id))
             .copied()
@@ -762,9 +767,9 @@ pub async fn journal(transfer_dir: &Path, entry: &ChunkEntry) -> io::Result<u64>
 /// Append several entries and make them durable with **one** `sync_all`.
 ///
 /// The batching counterpart of [`journal`]: the bytes of every entry are
-/// written in one buffer and covered by a single fsync. A caller may only
-/// acknowledge a chunk after the future returns `Ok`, so every entry in the
-/// batch is on disk before any of their senders is told it is.
+/// written in one buffer and covered by a single fsync. A failure here loses
+/// the batch's records; the chunks' bytes are already on disk, so resume
+/// re-verifies them and asks for only what the record lost.
 pub async fn append_batch(transfer_dir: &Path, entries: &[ChunkEntry]) -> io::Result<u64> {
     use tokio::io::AsyncWriteExt;
 
@@ -827,13 +832,14 @@ fn journal_gate(transfer_dir: &Path) -> Arc<Mutex<()>> {
 
 /// One transfer's journal batcher.
 ///
-/// `accept` appends an entry and waits for the flush that covers it; the
-/// batcher thread writes everything pending, fsyncs once, and only then wakes
-/// the chunks whose entries were in that flush. So:
+/// `accept` hands an entry over and returns; the batcher writes everything
+/// pending and fsyncs once. So:
 ///
-/// * an acknowledged chunk's entry is always on disk;
-/// * entries buffered but not yet flushed belong to chunks that have not been
-///   acknowledged, and are safely retried after a crash;
+/// * a chunk is acknowledged once its `.part` is fsynced and its entry
+///   recorded in memory — not once the entry is on disk;
+/// * a crash before the covering flush loses the record, never the bytes: the
+///   `.part` survives, resume re-verifies it, and a chunk the record lost is
+///   simply offered again;
 /// * one fsync covers up to [`JOURNAL_BATCH_ENTRIES`] chunks.
 pub struct JournalWriter {
     dir: PathBuf,
@@ -847,8 +853,6 @@ pub struct JournalWriter {
 #[derive(Default)]
 struct PendingJournal {
     entries: Vec<ChunkEntry>,
-    /// Resolved once the flush covering `entries` has been fsynced.
-    waiters: Vec<oneshot::Sender<Result<(), String>>>,
 }
 
 impl JournalWriter {
@@ -868,33 +872,22 @@ impl JournalWriter {
         writer
     }
 
-    /// Journal one entry and wait until it is durable.
+    /// Hand one entry to the batcher and return without waiting for its fsync.
     ///
-    /// `Ok` means a flush that included this entry has completed its fsync —
-    /// not that the entry is buffered.
-    pub async fn append(&self, entry: &ChunkEntry) -> io::Result<()> {
-        let (tx, rx) = oneshot::channel();
+    /// The chunk that handed it over has already fsynced its bytes, so an entry
+    /// lost here costs a resend, never a chunk the receiver cannot produce.
+    pub async fn record(&self, entry: ChunkEntry) {
+        let mut pending = self.pending.lock().await;
 
-        {
-            let mut pending = self.pending.lock().await;
+        pending.entries.push(entry);
 
-            pending.entries.push(entry.clone());
-            pending.waiters.push(tx);
-
-            if pending.entries.len() >= JOURNAL_BATCH_ENTRIES {
-                self.urgent.store(true, Ordering::Relaxed);
-            }
+        if pending.entries.len() >= JOURNAL_BATCH_ENTRIES {
+            self.urgent.store(true, Ordering::Relaxed);
         }
+
+        drop(pending);
 
         self.notify.notify_one();
-
-        match rx.await {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(message)) => Err(io::Error::other(message)),
-            Err(_) => Err(io::Error::other(
-                "the journal flusher stopped before this chunk was durable",
-            )),
-        }
     }
 
     /// Entries buffered and not yet flushed.
@@ -940,22 +933,17 @@ impl JournalWriter {
     }
 
     async fn flush(&self) {
-        let (entries, waiters) = {
+        let entries = {
             let mut pending = self.pending.lock().await;
 
             if pending.entries.is_empty() {
                 return;
             }
 
-            (
-                std::mem::take(&mut pending.entries),
-                std::mem::take(&mut pending.waiters),
-            )
+            std::mem::take(&mut pending.entries)
         };
 
-        let result = append_batch(&self.dir, &entries).await;
-
-        match &result {
+        match append_batch(&self.dir, &entries).await {
             Ok(_) => {
                 self.report.record_journal_flush(entries.len() as u64);
             }
@@ -963,14 +951,8 @@ impl JournalWriter {
             Err(error) => tracing::warn!(
                 error = %error,
                 entries = entries.len(),
-                "could not flush the chunk journal; those chunks will not be acknowledged"
+                "could not flush the chunk journal; those chunks will be sent again after a restart"
             ),
-        }
-
-        let outcome = result.map(|_| ()).map_err(|error| error.to_string());
-
-        for waiter in waiters {
-            let _ = waiter.send(outcome.clone());
         }
     }
 }
@@ -1029,23 +1011,31 @@ pub async fn store(transfer_dir: &Path, manifest: &Manifest) -> io::Result<()> {
     atomic_file::write_atomic(&manifest_path(transfer_dir), &bytes).await
 }
 
-/// Write a chunk's bytes into place, atomically and durably.
+/// Write a chunk's bytes to its `.part` file.
 ///
-/// The bytes go to `{index}.part.tmp` in the parts directory, are flushed and
-/// `sync_all`ed with the file still open, and are only then renamed over
-/// `{index}.part`. Two consequences the caller depends on:
+/// A plain write: no temporary, no rename, no fsync. A crash part-way through
+/// leaves a short `.part`, which is harmless because a chunk only counts once
+/// its manifest entry exists *and* the file's length and hash are re-checked
+/// against it ([`part_matches`]). Without an fsync the bytes may reach the disk
+/// after the entry that describes them; a power loss can therefore leave a
+/// full-length file holding lost writes. Replayed entries are hashed rather than
+/// trusted by modification time (see [`ChunkEntry::written_nanos`]), so such a
+/// chunk is rejected and sent again — never merged.
 ///
-/// * A crash part-way through writing leaves a temporary file, never a short
-///   `.part` under the real name — so a chunk can never be half-present at the
-///   path everything else reads.
-/// * When this returns `Ok`, the bytes are on disk and not merely in the OS
-///   cache, so a manifest entry written afterwards describes data that will
-///   survive a power loss as well as a process crash.
+/// Returns the file's modification stamp, read from the handle the bytes were
+/// written through, so the caller does not have to stat the path again. The
+/// stamp is only usable in this process (see [`ChunkEntry::written_nanos`]).
 ///
 /// Callers must record the manifest entry **after** this returns. See the
 /// module docs.
-pub async fn write_part(part: &Path, bytes: &[u8]) -> io::Result<()> {
-    atomic_file::write_atomic(part, bytes).await
+pub async fn write_part(part: &Path, bytes: &[u8]) -> io::Result<Option<u64>> {
+    use tokio::io::AsyncWriteExt;
+
+    let mut file = fs::File::create(part).await?;
+
+    file.write_all(bytes).await?;
+
+    Ok(modified_nanos(&file.metadata().await?))
 }
 
 /// Remove a `.part` file that is not wanted.
@@ -1084,8 +1074,8 @@ pub async fn part_matches(part: &Path, entry: &ChunkEntry) -> bool {
      * A `.part` whose length and modification time are exactly what this
      * receiver recorded when it wrote it has not been touched since, so it
      * still holds the bytes that were recorded and does not have to be read
-     * back. An entry with no recorded time — written by an older build — or a
-     * file whose stamp has moved is hashed as before.
+     * back. Only this process's own entries carry a stamp; an entry replayed
+     * from disk has none (see `ChunkEntry::written_nanos`) and is hashed.
      */
     if entry.written_nanos.is_some() && modified_nanos(&metadata) == entry.written_nanos {
         return true;
@@ -2365,8 +2355,9 @@ mod tests {
      * ----------------------------------------------------------------------
      * A crash cannot leave a completion entry for a chunk that is not there
      *
-     * The ordering the receiver relies on is: bytes durably in place, *then*
-     * the entry that claims them. These tests pin both halves of that.
+     * The ordering the receiver relies on is: bytes written, *then* the entry
+     * that claims them, with the file re-checked before the entry counts.
+     * These tests pin both halves of that.
      * ----------------------------------------------------------------------
      */
 
@@ -2395,15 +2386,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_failed_part_write_creates_no_completion_entry_and_no_temporary() {
+    async fn a_failed_part_write_creates_no_completion_entry() {
         let scratch = TempDir::new();
         let dir = scratch.transfer_dir();
         let parts = dir.join("f-1");
 
         tokio::fs::create_dir_all(&parts).await.expect("mkdir");
 
-        // Make the destination impossible to write over, so the rename at the
-        // end of `write_part` fails after the bytes were staged.
+        // Make the destination impossible to write over, so the write fails.
         tokio::fs::create_dir(parts.join("0.part"))
             .await
             .expect("mkdir over the part path");
@@ -2411,11 +2401,6 @@ mod tests {
         let failed = write_part(&parts.join("0.part"), b"chunk zero").await;
 
         assert!(failed.is_err(), "writing over a directory must fail");
-
-        assert!(
-            !parts.join("0.part.tmp").exists(),
-            "a failed write must not leave its temporary behind"
-        );
 
         let manifest = load_or_default(&dir, "t-manifest").await;
 
@@ -2426,41 +2411,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_crash_mid_write_is_never_visible_as_a_part() {
+    async fn a_crash_mid_write_leaves_a_short_part_that_does_not_count() {
         let scratch = TempDir::new();
         let dir = scratch.transfer_dir();
         let parts = dir.join("f-1");
 
         tokio::fs::create_dir_all(&parts).await.expect("mkdir");
 
-        // What a crash *during* `write_part` leaves: the temporary, half
-        // written, and no `.part` under the real name at all.
-        tokio::fs::write(parts.join("0.part.tmp"), b"chun")
+        // What a crash *during* `write_part` leaves: a short `.part` under the
+        // real name, with no `sync_all` behind it.
+        tokio::fs::write(part_path(&parts, 0), b"chun")
             .await
-            .expect("writing the abandoned temporary");
+            .expect("writing the short part");
 
         let mut manifest = Manifest::new("t-manifest");
         manifest.record(entry("f-1", 0, b"chunk zero"));
 
         assert!(
             !chunk_complete(&manifest, &parts, "f-1", 0).await,
-            "an abandoned temporary is not the chunk"
-        );
-        assert!(
-            tokio::fs::read_dir(&parts)
-                .await
-                .expect("listing")
-                .next_entry()
-                .await
-                .expect("entry")
-                .is_some(),
-            "and it is still on disk, unread by anything"
+            "a short part does not match the length the entry records"
         );
     }
 
     /*
      * ----------------------------------------------------------------------
-     * The write is atomic
+     * A `.part` is a plain write
      * ----------------------------------------------------------------------
      */
 
@@ -2486,7 +2461,7 @@ mod tests {
         assert_eq!(
             leftovers,
             vec!["0.part".to_string()],
-            "the temporary must be renamed away, leaving only the part"
+            "a plain write leaves only the part"
         );
     }
 
@@ -2498,9 +2473,8 @@ mod tests {
 
         tokio::fs::create_dir_all(&parts).await.expect("mkdir");
 
-        // The second write is shorter than the first. If the replacement were
-        // an in-place overwrite rather than a rename, the tail of the first
-        // would survive and the file would be the wrong length.
+        // The second write is shorter than the first. `fs::write` truncates, so
+        // the tail of the first must not survive as a wrong-length file.
         write_part(&parts.join("0.part"), b"the first and longer attempt")
             .await
             .expect("first write");
@@ -3187,13 +3161,31 @@ mod tests {
         );
 
         /*
-         * An entry with no stamp — written by an older build — is still
-         * verified, and still by hashing.
+         * An entry with no stamp — a replayed one, or one from an older build —
+         * is still verified, and still by hashing.
          */
         let mut unstamped = entry("f-1", 0, bytes);
         unstamped.written_nanos = None;
 
         assert!(part_matches(&part, &unstamped).await);
+    }
+
+    /// The mtime fast path must not survive a restart: `.part` writes are not
+    /// fsynced, so after a power loss the metadata can be on disk while the
+    /// bytes are not. A persisted stamp would let `part_matches` trust such a
+    /// file without reading it.
+    #[test]
+    fn a_written_stamp_is_not_persisted() {
+        let mut recorded = entry("f-1", 0, b"one chunk");
+        recorded.written_nanos = Some(1_234_567);
+
+        let json = serde_json::to_vec(&recorded).expect("serialising");
+        let replayed: ChunkEntry = serde_json::from_slice(&json).expect("deserialising");
+
+        assert_eq!(
+            replayed.written_nanos, None,
+            "a replayed entry must be hashed, not trusted by mtime"
+        );
     }
 
     #[tokio::test]

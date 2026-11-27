@@ -33,10 +33,11 @@ the backend to create the transfer; the backend tells the desktop over the
 WebSocket to start it; the desktop scans the files, negotiates chunk size and a
 transfer key with the receiver, splits the files into 256 KiB–512 KiB chunks, and
 streams each chunk (compress → encrypt → HTTP POST). The receiver decrypts,
-decompresses, writes the chunk durably as a `.part`, records it in a journal, and
-answers 200 only once it is durable. After the last chunk of a file arrives, the
-receiver merges the parts, verifies the whole-file digest, and renames the result
-into the user's Downloads folder.
+decompresses, writes the chunk as a `.part`, records it in memory and hands it to
+the journal, and answers 200 without fsyncing either — every part is re-verified
+against its record before it is merged, so a lost write costs a resend. After the
+last chunk of a file arrives, the receiver merges the parts, verifies the
+whole-file digest, and renames the result into the user's Downloads folder.
 
 ---
 
@@ -173,6 +174,8 @@ is the hot loop.
      breakdown (`X-VilSend-LockWait-Ms`, `PartWrite-Ms`, `Journal-Ms`, `Accept-Ms`)
      and live counters (in-flight, journal pending, part files, incoming bytes,
      compactions, journal flushes, compaction ms) for the sender's telemetry.
+     These are sampled — the first chunk of a transfer, then every 8th — because
+     building them costs a manifest lock per chunk.
    - `409` with `X-VilSend-Missing-Chunks` → the receiver dropped specific chunks;
      the sender resends exactly those.
    - `422` → integrity mismatch, do not retry this file blindly.
@@ -194,10 +197,11 @@ is the hot loop.
    require `Authorization`.
 3. Reject an unsafe relative path (`is_contained`): no absolute paths, no `..`,
    no drive/UNC prefixes.
-4. If the transfer is marked `refused` (a previous assembly was rejected), answer
-   `409` until a new session arrives — this keeps sender and receiver agreeing on
-   what was delivered.
-5. Look up the transfer key and the `DownloadState`; unknown → `401`/`404`.
+4. Look up the transfer key and the `DownloadState`; unknown → `401`/`404`.
+5. If the download's `refused` atomic is set (a previous assembly was rejected),
+   answer `409` until a new session clears it — this keeps sender and receiver
+   agreeing on what was delivered. It is a per-transfer atomic, not a lock on a
+   process-wide set, because every chunk reads it.
 6. If the transfer already completed, answer `200` and drop the chunk.
 7. Decode and validate the 12-byte nonce.
 8. **Decrypt** (`crypto::decrypt_chunk`) on the blocking pool.
@@ -208,8 +212,10 @@ is the hot loop.
 
 ### 4.3 Durable storage (`chunk_sink::accept` → `store_chunk`)
 
-The invariant: **a chunk is acknowledged only after its bytes and its journal
-entry are durable.**
+The invariant: **a chunk is acknowledged only after its bytes are written and
+its manifest entry is recorded in memory.** Neither write is fsynced: the
+`.part` is a plain write and the journal line is fsynced in the background (see
+§9.1). Safety comes from re-verification, not from ordering on the ACK path.
 
 `accept` (`chunk_sink.rs:146`):
 
@@ -219,8 +225,8 @@ entry are durable.**
 4. SHA-256 the plaintext on the blocking pool **before** taking any lock.
 5. **Reserve the chunk** (`in_flight` map, keyed by transfer/file/index):
    - First attempt owns it.
-   - A duplicate waits on a oneshot and then re-checks — the chunk is written and
-     fsynced once.
+   - A duplicate waits on a oneshot and then re-checks — the chunk is written
+     once.
 6. **Already-complete check** (outside the transfer lock as of the current code):
    - In-memory manifest has an entry whose length and hash match, and the
      on-disk part still matches (`part_matches`: metadata, mtime fast path,
@@ -228,36 +234,45 @@ entry are durable.**
    - If so, answer `AlreadyPresent` and release the reservation.
 7. **`store_chunk`** with no transfer lock held:
    - Discard any stale `.part` under that name.
-   - `write_part`: write a temporary in the same directory, flush, `sync_all`,
-     then rename over `{index}.part`. A crash never leaves a short part under the
-     real name.
-   - Record the written file's mtime (`written_nanos`) so a later duplicate can be
-     recognized without re-hashing.
+   - `write_part`: a plain `fs::write` to `{index}.part` — no temporary, no
+     rename, no `sync_all`. A crash leaves a short part, which the recorded length
+     rejects; a power loss can leave a full-length part whose bytes were lost,
+     which the recorded hash rejects.
+   - Record the written file's mtime (`written_nanos`) so a later duplicate within
+     this process can be recognized without re-hashing. The stamp is never
+     persisted: a replayed entry is hashed instead.
    - Record the entry in the in-memory `Manifest` under the manifest mutex.
-   - `JournalWriter::append`: queue the entry and wait for the batch flush.
-     The batcher writes all pending entries and performs **one fsync** for the
-     batch (`JOURNAL_BATCH_ENTRIES`); every waiter is woken only when that fsync
-     succeeds. An ack therefore implies durability.
-   - If the flush fails, the in-memory entry is removed so a retry re-writes
-     instead of being answered from memory.
-   - **No full-manifest rewrite happens here.** The journal *is* the durable
-     record during the transfer; the manifest is written once when the transfer
-     ends (see §6), so no fsync of a growing document sits on the chunk path.
+   - `JournalWriter::record`: hand the entry to the batcher and return. The
+     batcher writes all pending entries and performs **one fsync** for the batch
+     (`JOURNAL_BATCH_ENTRIES`); no chunk waits for it.
+   - The in-memory record is what `finish` folds into the manifest, so a chunk
+     whose journal line was lost still completes the transfer correctly. After a
+     crash, that chunk is re-verified on disk and re-sent if absent.
+   - **No full-manifest rewrite happens here.** The journal is the crash-safe
+     copy of the record during the transfer; the manifest is written once when
+     the transfer ends (see §6), so no fsync of a growing document sits on the
+     chunk path.
 8. Release the reservation with `Ok`/`Err`, waking waiters.
 9. Update progress counters, emit `TransferProgress`, write the network report.
+10. Return whether this chunk made the file's recorded count reach
+    `total_chunks`. The caller runs the completion path only for that chunk.
 
 ---
 
 ## 5. Assembling and publishing a file
 
-When the last chunk of a file has been stored, `receive` calls
-`chunk_sink::finish` (`chunk_sink.rs:502`). It runs under the transfer lock so
-only one call can publish:
+When the chunk that makes a file's recorded count reach `total_chunks` is
+stored, `accept` says so and `receive` calls `chunk_sink::finish`
+(`chunk_sink.rs:502`). Every other chunk short-circuits to `Incomplete` without
+touching the transfer lock, so the steady-state ACK is not serialised behind a
+completion check. `finish` runs under the transfer lock so only one call can
+publish:
 
 1. If the transfer already completed, return `Published`.
 2. Load the in-memory manifest (the journal was replayed into it at load time).
-3. Cheap check: are all `0..total_chunks` recorded? If not → `Incomplete`
-   (the normal answer for every chunk except the last).
+3. Cheap check: are all `0..total_chunks` recorded? If not → `Incomplete`.
+   Defensive: the gate said the count was complete a moment ago, but a record can
+   be pruned between the two checks.
 4. Expensive check, only when needed:
    - If the sender described a whole-file digest **and** every chunk digest, and
      all parts are present by metadata, skip the full re-hash — the merge will
@@ -328,7 +343,7 @@ Receiver:
 ```
 <app_data>/transfers/incoming/{transfer_id}/
     manifest.json          compacted manifest (written at handshake and at finish)
-    chunks.journal         append-only, fsynced in batches; replayed on load
+    chunks.journal         append-only, fsynced in batches in the background; replayed on load
     {file_id}/{index}.part one durable part per chunk
 <app_data>/transfers/reports/{id}.json(.md)
 <Downloads>/<relative_path>          the published file
@@ -349,8 +364,10 @@ Receiver:
   checks each `.part` on disk. The status endpoint reports exactly the chunks
   that are present and still match; the sender re-sends the rest.
 - A journal that was never compacted is fine: replay reconstructs the same
-  manifest, so no acked chunk is lost. A partial journal line (crash mid-append)
-  is skipped — that chunk is simply not counted and is re-sent.
+  manifest. A partial journal line (crash mid-append) is skipped, and a line
+  that never reached disk loses only the record — `verified_completion` still
+  finds the `.part` bytes, or reports the chunk missing so it is re-sent. No
+  acked chunk is ever counted without its bytes.
 - Pause/cancel: `pause` sets a flag; `cancel` notifies the receiver and removes
   the receiver's transfer directory (`cleanup::remove_transfer`). Abandoned
   incoming directories are removed by a TTL sweep that never touches transfers
@@ -360,8 +377,11 @@ Receiver:
 
 ## 9. Invariants worth remembering
 
-1. **Ack ⇒ durable.** The receiver answers 200 for a chunk only after the part is
-   fsynced and a journal entries covering it is fsynced.
+1. **Ack ⇒ bytes written, record made.** The receiver answers 200 for a chunk
+   only after the part is written and its entry recorded; neither is fsynced on
+   that path. A crash costs a resend of whatever did not reach the disk — the
+   recorded length and hash are re-checked before a chunk counts or is merged,
+   so a lost write is never counted.
 2. **One writer per chunk.** The in-flight reservation makes duplicate requests
    wait for the first write instead of writing twice.
 3. **A part alone is not progress.** It counts only with a matching manifest
@@ -412,8 +432,8 @@ sequenceDiagram
         S->>S: AES-GCM seal
         S->>R: POST /transfer/chunk
         R->>R: decrypt, decompress, hash
-        R->>D: write .part (fsync + rename)
-        R->>D: journal append (batched fsync)
+        R->>D: write .part (plain write)
+        R->>D: queue journal entry (fsynced later, in batches)
         R-->>S: 200 + timing/counter headers
         S->>S: progress event, checkpoint
     end

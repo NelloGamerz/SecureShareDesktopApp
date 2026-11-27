@@ -592,8 +592,8 @@ impl ProtocolSession for LegacyV1Session {
         );
 
         /*
-         * The round trip — headers, body, and the wait for the receiver to
-         * fsync and acknowledge — measured on its own. This is the half the
+         * The round trip — headers, body, and the receiver's write and
+         * acknowledgement — measured on its own. This is the half the
          * network and the receiver own, and the one a report can point at when
          * a chunk is slow for reasons this process did not cause.
          */

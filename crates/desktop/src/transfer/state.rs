@@ -484,6 +484,19 @@ pub struct DownloadState {
     pub paused: AtomicBool,
     pub cancelled: AtomicBool,
 
+    /// Set when an assembly of this transfer was refused and no session has
+    /// been opened since. Chunk requests are answered `409` while it is set.
+    ///
+    /// Per transfer, so the chunk path reads an atomic instead of locking the
+    /// process-wide refused set on every chunk.
+    pub refused: AtomicBool,
+
+    /// Files of this transfer whose parts directory has already been created.
+    ///
+    /// `create_dir_all` is idempotent, so a racing first chunk creating it twice
+    /// is harmless; this only spares the syscall on every later chunk.
+    pub dirs_created: Mutex<HashSet<String>>,
+
     pub started_at: Instant,
 
     /// When a chunk last arrived. Silence longer than the stall timeout is how

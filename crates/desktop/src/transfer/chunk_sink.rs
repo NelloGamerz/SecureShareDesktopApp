@@ -2,11 +2,12 @@
 //!
 //! # Why this is its own module
 //!
-//! Writing a chunk durably is the receiver's one irreversible act, and it has a
-//! precise shape: the `.part` bytes must be on disk *before* the manifest entry
-//! that describes them, or a crash leaves the receiver claiming a chunk it
-//! cannot produce. That ordering is a correctness property, and it must exist
-//! once.
+//! Writing a chunk is the receiver's one irreversible act, and it has a precise
+//! shape: the `.part` bytes are written *before* the manifest entry that
+//! describes them, and an entry never counts unless the bytes still verify
+//! against it. Neither write is fsynced on this path, so after a power loss the
+//! bytes may lag the record; the re-verification is what keeps that safe. That
+//! ordering is a correctness property, and it must exist once.
 //!
 //! Before this module it existed inside the `/transfer/chunk` axum handler,
 //! which meant the framed v2 session either had to duplicate it — two
@@ -36,7 +37,7 @@ use std::sync::atomic::Ordering;
 
 use vilsend_core::DomainEvent;
 
-use crate::models::{file_info::modified_nanos, progress, transfer::TransferStatus};
+use crate::models::{progress, transfer::TransferStatus};
 use crate::transfer::{
     manager::DESCRIBE_DIGESTS,
     manifest, network_report,
@@ -47,7 +48,8 @@ use crate::transfer::{
 /// What happened to a chunk that was handed over.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Accepted {
-    /// The bytes and their manifest entry are durably in place.
+    /// The bytes are written and their manifest entry is recorded. Neither the
+    /// `.part` nor the journal line is fsynced; resume re-verifies the bytes.
     Stored,
     /// The receiver already had this exact chunk, verified against its own
     /// record. Nothing was written, and nothing needed to be.
@@ -137,12 +139,21 @@ fn storage_failure(
     SinkError::Storage(message)
 }
 
-/// Write one chunk durably and record it.
+/// Write one chunk and record it.
 ///
-/// The order is the invariant: `write_part` (fsync + rename), *then* the
-/// manifest entry, *then* `store` (fsync + rename). A crash between any two
-/// leaves a chunk the receiver does not count — which costs a resend — never a
-/// counted chunk it cannot produce.
+/// The order is the invariant: the bytes, *then* the manifest entry. A crash
+/// between the two leaves a chunk the receiver does not count — which costs a
+/// resend — never a counted chunk it cannot produce.
+///
+/// Neither step is fsynced: the entry is recorded in memory and handed to the
+/// journal batcher, and the `.part` is a plain write. After a crash the entry is
+/// re-verified against the file by hash (a replayed entry has no mtime stamp),
+/// so a chunk whose bytes were lost is sent again rather than merged.
+///
+/// The returned flag says whether this chunk was the last the file was waiting
+/// for. The caller only runs its completion work — which takes the transfer
+/// lock — when it is true, so the steady-state ACK never queues behind another
+/// chunk's finish.
 pub(crate) async fn accept(
     state: &ReceiverState,
     download: &DownloadState,
@@ -151,7 +162,7 @@ pub(crate) async fn accept(
     chunk_index: u64,
     total_chunks: u64,
     plaintext: Vec<u8>,
-) -> Result<(Accepted, SinkTimings), SinkError> {
+) -> Result<(Accepted, SinkTimings, bool), SinkError> {
     /*
      * Cancellation is checked before any lock is taken, and the pause wait
      * before it. Neither belongs under a lock: a paused transfer has nothing to
@@ -169,15 +180,25 @@ pub(crate) async fn accept(
     let transfer_dir = state.transfer_dir(transfer_id);
     let parts = transfer_dir.join(file_id);
 
-    tokio::fs::create_dir_all(&parts).await.map_err(|e| {
-        storage_failure(
-            state,
-            download,
-            transfer_id,
-            Some(chunk_index),
-            format!("could not create the chunk directory: {e}"),
-        )
-    })?;
+    /*
+     * Once per file, not once per chunk: the directory is created the first
+     * time a chunk of the file arrives and the answer is remembered on the
+     * download state. Two chunks racing the first creation just both succeed
+     * (`create_dir_all` is idempotent).
+     */
+    if !lock_or_recover(&download.dirs_created, "created dirs").contains(file_id) {
+        tokio::fs::create_dir_all(&parts).await.map_err(|e| {
+            storage_failure(
+                state,
+                download,
+                transfer_id,
+                Some(chunk_index),
+                format!("could not create the chunk directory: {e}"),
+            )
+        })?;
+
+        lock_or_recover(&download.dirs_created, "created dirs").insert(file_id.to_owned());
+    }
 
     let part = manifest::part_path(&parts, chunk_index);
 
@@ -220,7 +241,8 @@ pub(crate) async fn accept(
      * which is what lets distinct chunks of one transfer proceed concurrently.
      *
      * The in-flight check comes first: a write that has recorded its entry in
-     * memory but not yet fsynced it must not be acknowledged by a duplicate.
+     * memory but not yet handed it to the journal must not be acknowledged by a
+     * duplicate.
      */
     let lock_wait = loop {
         let started = std::time::Instant::now();
@@ -243,7 +265,7 @@ pub(crate) async fn accept(
          * entry — left by an older build, or by a crash before the manifest was
          * committed — is not evidence of anything and gets written again.
          */
-        let (candidate, placement) = {
+        let (candidate, placement, file_complete) = {
             let handle = state.manifest_handle(transfer_id).await;
             let mut record = handle.lock().await;
 
@@ -269,7 +291,12 @@ pub(crate) async fn accept(
                 _ => None,
             };
 
-            (candidate, placement)
+            // `>=`, not `==`: a duplicate of an already-counted index must still
+            // drive `finish`, which is what repairs a file whose recorded chunks
+            // did not all verify.
+            let file_complete = record.recorded_count(file_id) >= total_chunks;
+
+            (candidate, placement, file_complete)
         };
 
         /*
@@ -305,6 +332,7 @@ pub(crate) async fn accept(
                     accepted_for: accepted_started.elapsed(),
                     ..SinkTimings::default()
                 },
+                file_complete,
             ));
         }
 
@@ -347,9 +375,9 @@ pub(crate) async fn accept(
 /// Phases 2 and 3 of [`accept`]: write the part outside the transfer lock, then
 /// re-enter only to record and journal it.
 ///
-/// The journal entry is recorded in memory before the flush and taken back out
-/// if the flush fails, so a retry cannot be answered from a record that is not
-/// on disk.
+/// The journal entry is recorded in memory and queued for the batcher. The
+/// fsync behind it is not awaited, so a retry after a crash is answered from
+/// what the journal replay found — and the bytes are re-verified either way.
 #[allow(clippy::too_many_arguments)]
 async fn store_chunk(
     state: &ReceiverState,
@@ -367,7 +395,7 @@ async fn store_chunk(
     plaintext: Vec<u8>,
     chunk_length: u64,
     chunk_hash: String,
-) -> Result<(Accepted, SinkTimings), SinkError> {
+) -> Result<(Accepted, SinkTimings, bool), SinkError> {
     /*
      * Whatever is on disk under this name is not this chunk: there was no entry
      * for it, or the entry disagreed with what arrived, or the bytes did not
@@ -423,10 +451,9 @@ async fn store_chunk(
 
         manifest::Placement::Parts => {
             /*
-             * `write_part` writes a temporary and renames it into place once its
-             * bytes are flushed and synced, so a crash mid-write cannot leave a
-             * short `.part` under the real name — and when it returns, the bytes
-             * are durably on disk.
+             * `write_part` is a plain write. A crash mid-write leaves a short
+             * `.part`, which is fine: the entry records the full length and hash,
+             * and a short file fails that check before it is ever merged.
              */
             manifest::discard_part(part).await.map_err(|e| {
                 storage_failure(
@@ -438,7 +465,7 @@ async fn store_chunk(
                 )
             })?;
 
-            manifest::write_part(part, &plaintext).await.map_err(|e| {
+            let written_nanos = manifest::write_part(part, &plaintext).await.map_err(|e| {
                 storage_failure(
                     state,
                     download,
@@ -448,14 +475,7 @@ async fn store_chunk(
                 )
             })?;
 
-            (
-                None,
-                tokio::fs::metadata(part)
-                    .await
-                    .ok()
-                    .as_ref()
-                    .and_then(modified_nanos),
-            )
+            (None, written_nanos)
         }
     };
 
@@ -471,13 +491,13 @@ async fn store_chunk(
     };
 
     /*
-     * Record the chunk in memory, then journal it. The in-memory record must
-     * be visible to a concurrent compaction before the journal is flushed —
+     * Record the chunk in memory, then hand the entry to the journal batcher.
+     * The in-memory record must be visible to a concurrent compaction —
      * `manifest::store` takes the same record lock, and only entries already in
-     * it are written into the manifest. If the flush fails the entry is taken
-     * back out, so a retry re-writes rather than being answered from memory.
+     * it are written into the manifest — which is also why the entry is folded
+     * into the manifest at completion even if its journal line never lands.
      */
-    {
+    let file_complete = {
         let handle = state.manifest_handle(transfer_id).await;
         let mut record = handle.lock().await;
 
@@ -491,7 +511,16 @@ async fn store_chunk(
         let started = std::time::Instant::now();
         record.record(entry.clone());
         state.record_manifest_lookup(transfer_id, started.elapsed());
-    }
+
+        /*
+         * Read under the same lock as the record: `recorded_counts` is O(1), so
+         * the gate costs nothing at the point the entry is already written.
+         * `>=` rather than `==` so a rewritten duplicate of a counted index
+         * still drives completion — that is what repairs a file whose recorded
+         * chunks did not all verify.
+         */
+        record.recorded_count(file_id) >= total_chunks
+    };
 
     let journal = state
         .journal_for(transfer_id, std::sync::Arc::clone(&download.report))
@@ -499,30 +528,16 @@ async fn store_chunk(
 
     let journal_started = std::time::Instant::now();
 
-    let flushed = journal.append(&entry).await;
+    journal.record(entry).await;
 
     let journal_wait = journal_started.elapsed();
 
-    if let Err(error) = flushed {
-        let handle = state.manifest_handle(transfer_id).await;
-
-        handle.lock().await.forget(file_id, chunk_index);
-
-        return Err(storage_failure(
-            state,
-            download,
-            transfer_id,
-            Some(chunk_index),
-            format!("could not journal the chunk: {error}"),
-        ));
-    }
-
     /*
-     * No compaction here: the journal *is* the durable record during the
-     * transfer, and `finish` folds it into the manifest once when the transfer
-     * ends. Rewriting the manifest per chunk meant an fsync of a document that
-     * grows linearly with the transfer, under the transfer lock, which is what
-     * every other chunk queued behind.
+     * No compaction here: the in-memory record is authoritative during the
+     * transfer and the journal is its crash-safe copy, which `finish` folds into
+     * the manifest once when the transfer ends. Rewriting the manifest per chunk
+     * meant an fsync of a document that grows linearly with the transfer, under
+     * the transfer lock, which is what every other chunk queued behind.
      */
 
     // Progress moves only after the chunk is written and recorded — the same
@@ -574,6 +589,7 @@ async fn store_chunk(
             journal: journal_wait,
             accepted_for,
         },
+        file_complete,
     ))
 }
 
@@ -797,7 +813,7 @@ pub(crate) async fn finish(
     {
         Ok(Assembly::Published) => {
             // Whatever was refused before, the file is delivered now.
-            state.refused.lock().await.remove(transfer_id);
+            download.refused.store(false, Ordering::Relaxed);
 
             /*
              * A published file is no longer progress the receiver still holds,
@@ -949,7 +965,7 @@ pub(crate) async fn finish(
 
             // Nothing else may be acknowledged for this transfer until the sender
             // has been told.
-            state.refused.lock().await.insert(transfer_id.to_owned());
+            download.refused.store(true, Ordering::Relaxed);
 
             {
                 let mut phases = download.phases.lock().expect("phases lock poisoned");
@@ -1304,7 +1320,7 @@ mod tests {
         for (file_id, bytes) in [("f-1", b"first".as_slice()), ("f-2", b"secnd")] {
             assert!(matches!(
                 accept(&state, &download, "t-multi", file_id, 0, 1, bytes.to_vec()).await,
-                Ok((Accepted::Stored, _))
+                Ok((Accepted::Stored, _, _))
             ));
         }
 
@@ -1353,21 +1369,30 @@ mod tests {
 
         // The tail arrives after one middle chunk, so the chunk size is known
         // by the time it is placed.
+        let mut completes = Vec::new();
+
         for (index, bytes) in [chunks[1], chunks[2], chunks[0]] {
-            assert!(matches!(
-                accept(
-                    &state,
-                    &download,
-                    "t-direct",
-                    "f-1",
-                    index,
-                    3,
-                    bytes.to_vec()
-                )
-                .await,
-                Ok((Accepted::Stored, _))
-            ));
+            let (accepted, _, file_complete) = accept(
+                &state,
+                &download,
+                "t-direct",
+                "f-1",
+                index,
+                3,
+                bytes.to_vec(),
+            )
+            .await
+            .expect("storing a chunk");
+
+            assert_eq!(accepted, Accepted::Stored);
+            completes.push(file_complete);
         }
+
+        assert_eq!(
+            completes,
+            vec![false, false, true],
+            "only the chunk that reaches the total completes the file"
+        );
 
         let parts = state.transfer_dir("t-direct").join("f-1");
 
@@ -1421,7 +1446,7 @@ mod tests {
                     bytes.to_vec()
                 )
                 .await,
-                Ok((Accepted::Stored, _))
+                Ok((Accepted::Stored, _, _))
             ));
         }
 
@@ -1472,6 +1497,8 @@ mod tests {
             received_chunks: std::sync::atomic::AtomicU64::new(0),
             paused: std::sync::atomic::AtomicBool::new(false),
             cancelled: std::sync::atomic::AtomicBool::new(false),
+            refused: std::sync::atomic::AtomicBool::new(false),
+            dirs_created: std::sync::Mutex::new(std::collections::HashSet::new()),
             started_at: std::time::Instant::now(),
             last_activity: std::sync::Mutex::new(std::time::Instant::now()),
             status: std::sync::Mutex::new(TransferStatus::Pending),
@@ -1489,14 +1516,15 @@ mod tests {
         }
     }
 
-    /// An acknowledged chunk survives a process restart: what a fresh
-    /// `ReceiverState` reads back comes from the journal on disk, not memory.
+    /// Nothing on the acknowledgement path is fsynced, so a crash can lose the
+    /// record, or the bytes, or both. It can never make a chunk count without
+    /// its bytes: either a fresh `ReceiverState` reports the chunk and its bytes
+    /// verify on disk, or it reports nothing and the sender sends it again.
     ///
-    /// This is the batching invariant stated as a test. `accept` is not allowed
-    /// to return until its entry is fsynced, so even the chunk whose batch was
-    /// smallest must be in the journal by the time it is acknowledged.
+    /// The write order is preserved — bytes, then entry — which is the half that
+    /// keeps the file from ever being assembled from an unrecorded chunk.
     #[tokio::test]
-    async fn an_acknowledged_chunk_is_durable_across_a_restart() {
+    async fn an_acknowledged_chunk_is_never_counted_without_its_bytes() {
         let root = unique_root("sink-durable");
 
         let state = ReceiverState::new(
@@ -1520,7 +1548,7 @@ mod tests {
                     bytes.to_vec()
                 )
                 .await,
-                Ok((Accepted::Stored, _))
+                Ok((Accepted::Stored, _, _))
             ));
         }
 
@@ -1546,9 +1574,11 @@ mod tests {
             let record = handle.lock().await;
 
             for index in [0u64, 1] {
-                let entry = record
-                    .entry("f-1", index)
-                    .expect("an acknowledged chunk must be in the journal");
+                // Absent is the safe answer: the journal flush may not have
+                // happened before the restart, and the chunk is sent again.
+                let Some(entry) = record.entry("f-1", index) else {
+                    continue;
+                };
 
                 let assembly =
                     manifest::assembly_path(&restarted.transfer_dir("t-durable").join("f-1"));
@@ -1559,7 +1589,8 @@ mod tests {
                         entry.offset.expect("a direct chunk records its offset"),
                         entry,
                     )
-                    .await
+                    .await,
+                    "a recorded chunk must have its verified bytes on disk"
                 );
             }
         }
@@ -1569,7 +1600,7 @@ mod tests {
 
     /// A duplicate of a chunk that is still being written waits for the first
     /// attempt and is then answered from the durable record, so exactly one
-    /// part write (and one part fsync) happens for the index.
+    /// part write happens for the index.
     #[tokio::test]
     async fn a_duplicate_chunk_is_written_once() {
         let root = unique_root("sink-duplicate");
@@ -1589,16 +1620,72 @@ mod tests {
 
         let stored = [&first, &second]
             .iter()
-            .filter(|result| matches!(result, Ok((Accepted::Stored, _))))
+            .filter(|result| matches!(result, Ok((Accepted::Stored, _, _))))
             .count();
 
         let present = [&first, &second]
             .iter()
-            .filter(|result| matches!(result, Ok((Accepted::AlreadyPresent, _))))
+            .filter(|result| matches!(result, Ok((Accepted::AlreadyPresent, _, _))))
             .count();
 
         assert_eq!(stored, 1, "one attempt owns the write");
         assert_eq!(present, 1, "the duplicate is answered from the record");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A file resumed where the last chunk is already held must still be
+    /// reported complete from the `AlreadyPresent` answer, or its caller would
+    /// never run the merge and the file would never publish.
+    #[tokio::test]
+    async fn a_duplicate_of_the_last_chunk_still_completes_the_file() {
+        let root = unique_root("sink-dup-last");
+
+        let state = ReceiverState::new(
+            std::sync::Arc::new(TestHost(root.join("downloads"))),
+            std::sync::Arc::new(vilsend_core::RecordingEventSink::new()),
+            root.clone(),
+        );
+
+        let transfer = download("t-dup-last");
+
+        for index in [0u64, 1] {
+            let (_, _, file_complete) = accept(
+                &state,
+                &transfer,
+                "t-dup-last",
+                "f-1",
+                index,
+                2,
+                b"data".to_vec(),
+            )
+            .await
+            .expect("storing");
+
+            assert_eq!(
+                file_complete,
+                index == 1,
+                "only the second chunk completes the file"
+            );
+        }
+
+        let (accepted, _, file_complete) = accept(
+            &state,
+            &transfer,
+            "t-dup-last",
+            "f-1",
+            1,
+            2,
+            b"data".to_vec(),
+        )
+        .await
+        .expect("duplicate");
+
+        assert_eq!(accepted, Accepted::AlreadyPresent);
+        assert!(
+            file_complete,
+            "the held last chunk is what completes the file"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -1634,8 +1721,8 @@ mod tests {
             accept(&state, &second, "t-b", "f-1", 0, 1, b"second".to_vec()),
         );
 
-        assert!(matches!(a, Ok((Accepted::Stored, _))));
-        assert!(matches!(b, Ok((Accepted::Stored, _))));
+        assert!(matches!(a, Ok((Accepted::Stored, _, _))));
+        assert!(matches!(b, Ok((Accepted::Stored, _, _))));
 
         let a = state.manifest_handle("t-a").await.lock().await.clone();
         let b = state.manifest_handle("t-b").await.lock().await.clone();

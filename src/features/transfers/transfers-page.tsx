@@ -118,7 +118,6 @@ function formatDuration(seconds: number) {
 }
 
 const preparingStatus: Record<string, string> = {
-  ACCEPTED: "Waiting for transfer to start...",
   CONNECTING: "Connecting...",
   WAITING_SENDER: "Waiting for sender...",
   HANDSHAKING: "Establishing secure connection...",
@@ -374,10 +373,7 @@ export function TransfersPage() {
                       ? (t.uploadedBytes / t.totalBytes) * 100
                       : 0;
 
-                  // ACCEPTED is only "in flight" for the newest transfer; older
-                  // rows keep that status as a stale artifact.
                   const isPreparing =
-                    (t.status === "ACCEPTED" && i === 0) ||
                     t.status === "CONNECTING" ||
                     t.status === "WAITING_SENDER" ||
                     t.status === "HANDSHAKING";
@@ -637,15 +633,25 @@ export function TransfersPage() {
                               </DropdownMenuItem>
                             )}
 
-                            {!t.sentByMe && t.status === "INTERRUPTED" && (
-                              <DropdownMenuItem
-                                onClick={() =>
-                                  handleTransferAction(t.id, "RESUME")
-                                }
-                              >
-                                Resume
-                              </DropdownMenuItem>
-                            )}
+                            {/*
+                              ACCEPTED is what the control plane keeps showing
+                              when the sender's app closes before the receiver
+                              ever got a chunk: the receiver has no local
+                              download to stall-detect, so it can never report
+                              INTERRUPTED. Offering Resume lets the receiver
+                              recover from that state.
+                            */}
+                            {!t.sentByMe &&
+                              (t.status === "INTERRUPTED" ||
+                                t.status === "ACCEPTED") && (
+                                <DropdownMenuItem
+                                  onClick={() =>
+                                    handleTransferAction(t.id, "RESUME")
+                                  }
+                                >
+                                  Resume
+                                </DropdownMenuItem>
+                              )}
 
                             {t.status === "FAILED" && (
                               <DropdownMenuItem>Retry</DropdownMenuItem>
