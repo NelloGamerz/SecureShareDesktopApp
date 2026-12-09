@@ -1908,7 +1908,7 @@ impl Telemetry {
                 "incomplete"
             };
 
-            let precompressed = descriptor.relative_path.as_deref().map_or(false, |path| {
+            let precompressed = descriptor.relative_path.as_deref().is_some_and(|path| {
                 crate::transfer::compression::is_precompressed(Path::new(path))
             });
 

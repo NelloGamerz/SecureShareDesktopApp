@@ -330,6 +330,7 @@ impl HttpClient {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn start_transfer(
         &self,
         endpoint: &str,

@@ -75,12 +75,6 @@ pub const MANIFEST_FILE: &str = "manifest.json";
 /// back into the manifest — and emptied — by [`store`].
 pub const CHUNK_JOURNAL_FILE: &str = "chunks.journal";
 
-/// How large the journal may grow before it is folded into the manifest.
-///
-/// A megabyte is a few thousand entries: replaying one at startup costs one
-/// read, and a transfer that reaches it rewrites its manifest once per megabyte
-/// of journal instead of once per chunk.
-
 /// How many chunk entries one journal flush may cover.
 ///
 /// Each chunk still writes its `.part` with its own fsync; this only decides
@@ -1134,6 +1128,7 @@ pub async fn write_chunk_at(path: &Path, offset: u64, bytes: Vec<u8>) -> io::Res
 
         let mut file = std::fs::OpenOptions::new()
             .create(true)
+            .truncate(false)
             .write(true)
             .open(&path)?;
 
@@ -1562,7 +1557,7 @@ pub async fn assembly_covers(assembly: &Path, expected_size: u64) -> bool {
 /// with the same index) keeps its fresh entry.
 pub fn apply_prune(record: &mut Manifest, file_id: &str, prune: &[(u64, ChunkEntry)]) {
     for (index, verified) in prune {
-        let unchanged = record.entry(file_id, *index).map_or(true, |current| {
+        let unchanged = record.entry(file_id, *index).is_none_or(|current| {
             current.chunk_hash == verified.chunk_hash
                 && current.chunk_length == verified.chunk_length
         });
