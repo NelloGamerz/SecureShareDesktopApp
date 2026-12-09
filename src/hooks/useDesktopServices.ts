@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import axios from "axios";
+import { useQueryClient } from "@tanstack/react-query";
 
 import { getDeviceInfo } from "@/services/getDeviceInfo";
 
@@ -19,8 +20,11 @@ import { useCurrentUserProfile } from "@/features/auth/auth-hooks";
 import { useAuth } from "@/contexts/auth-context";
 import { registerCurrentDevice } from "@/features/devices/devices-api";
 import { useTransferRequestStore } from "@/store/transfer-request-store";
+import { useUIStore } from "@/store/ui-store";
+import { acceptTransfer } from "@/features/transfers/transfers-api";
 
 export function useDesktopServices() {
+  const queryClient = useQueryClient();
   const { isLoaded, isAuthenticated: isSignedIn, logout } = useAuth();
 
   const { data: profile, isLoading } = useCurrentUserProfile({
@@ -172,15 +176,15 @@ export function useDesktopServices() {
           // ---------------------------------------------------
 
           /*
-           * Cloudflared reads its hostname from the keychain, so repair a
-           * missing hostname before starting it rather than letting the spawn
-           * fail on a lookup error.
+           * Cloudflared reads its hostname and token from the keychain, so
+           * repair either one missing before starting it rather than letting
+           * the spawn fail on a lookup error.
            */
           const hostname = await ensureTunnelHostname();
 
           if (!hostname) {
             console.error(
-              "[DesktopServices] Tunnel hostname unavailable. Skipping Cloudflared start.",
+              "[DesktopServices] Tunnel credentials unavailable. Skipping Cloudflared start.",
             );
           }
 
@@ -295,16 +299,39 @@ export function useDesktopServices() {
       unlisten = await onTransferRequest((request) => {
         console.log("Transfer event received", request);
 
-        useTransferRequestStore.getState().addRequest(request);
+        const autoAccept =
+          useUIStore.getState().autoAcceptTransfers;
+
+        if (!autoAccept) {
+          useTransferRequestStore.getState().addRequest(request);
+        }
 
         useNotificationStore.getState().addNotification({
           id: crypto.randomUUID(),
           kind: "transfer",
-          title: "Incoming transfer request",
-          description: `${request.file_name} transfer request received`,
+          title: autoAccept
+            ? "Incoming transfer accepted"
+            : "Incoming transfer request",
+          description: autoAccept
+            ? `${request.file_name} is downloading automatically`
+            : `${request.file_name} transfer request received`,
           timestamp: "Just now",
           read: false,
         });
+
+        // Auto-accept failures fall back to the manual pending list.
+        if (autoAccept) {
+          acceptTransfer(request.transfer_id)
+            // The backend now has the transfer; refetch so it appears in the
+            // main list without waiting for a manual action to invalidate it.
+            .then(() =>
+              queryClient.invalidateQueries({ queryKey: ["transfers"] }),
+            )
+            .catch((error) => {
+              console.error("[Transfer Listener] Auto-accept failed:", error);
+              useTransferRequestStore.getState().addRequest(request);
+            });
+        }
       });
 
       console.log(
@@ -318,7 +345,7 @@ export function useDesktopServices() {
     return () => {
       unlisten?.();
     };
-  }, []);
+  }, [queryClient]);
 
   // =========================================================
   // RETURN STATE FOR UI

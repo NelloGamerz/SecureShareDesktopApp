@@ -1,19 +1,24 @@
 import * as React from "react";
+import { invoke } from "@tauri-apps/api/core";
 import { motion } from "framer-motion";
 import {
   ArrowDownToLine,
   ArrowUpFromLine,
   // Download,
+  FolderOpen,
+  Loader2,
   MoreHorizontal,
   Plus,
   Check,
   X,
 } from "lucide-react";
+import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { useTransferRequestStore } from "@/store/transfer-request-store";
+import { useUIStore } from "@/store/ui-store";
 import {
   useTransferControls,
   useTransferProgressListener,
@@ -64,8 +69,23 @@ const statusVariant: Record<
   DOWNLOADING: "secondary",
   COMPLETED: "success",
   FAILED: "destructive",
+  INTERRUPTED: "destructive",
   CANCELLED: "destructive",
 };
+
+// States where cancelling still stops something — a sender's upload or a
+// receiver's download. Terminal states have nothing left to stop.
+const CANCELLABLE_STATUSES = new Set<string>([
+  "ACCEPTED",
+  "UPLOADING",
+  "DOWNLOADING",
+  "PAUSED",
+  "QUEUED",
+  "IN_PROGRESS",
+  "CONNECTING",
+  "WAITING_SENDER",
+  "HANDSHAKING",
+]);
 
 function formatFileSize(size: number) {
   if (size < 1024) {
@@ -81,6 +101,20 @@ function formatFileSize(size: number) {
   }
 
   return `${(size / (1024 * 1024 * 1024)).toFixed(1)} GB`;
+}
+
+function formatDuration(seconds: number) {
+  if (seconds < 60) {
+    return `${Math.ceil(seconds)}s`;
+  }
+
+  const minutes = Math.floor(seconds / 60);
+
+  if (minutes < 60) {
+    return `${minutes}m ${Math.round(seconds % 60)}s`;
+  }
+
+  return `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
 }
 
 const preparingStatus: Record<string, string> = {
@@ -106,6 +140,12 @@ export function TransfersPage() {
 
   const requests = useTransferRequestStore((state) => state.requests);
 
+  const removeRequest = useTransferRequestStore((state) => state.removeRequest);
+
+  // Auto-accepted transfers go straight to the main list; there is nothing to
+  // accept here.
+  const autoAccept = useUIStore((state) => state.autoAcceptTransfers);
+
   const uniqueRequests = React.useMemo(() => {
     return Array.from(
       new Map(requests.map((request) => [request.id, request])).values(),
@@ -115,19 +155,78 @@ export function TransfersPage() {
   // const removeRequest = useTransferRequestStore((state) => state.removeRequest);
   useTransferProgressListener();
 
-  const { data: transfers = [], isLoading, isError } = useTransfers();
+  const {
+    transfers,
+    isLoading,
+    isError,
+    hasMore,
+    isFetchingMore,
+    fetchMore,
+  } = useTransfers();
+
+  const loadMoreRef = React.useRef<HTMLTableRowElement | null>(null);
+
+  React.useEffect(() => {
+    const node = loadMoreRef.current;
+
+    // The sentinel unmounts once there is nothing left to fetch.
+    if (!node || !hasMore) return;
+
+    const observer = new IntersectionObserver(
+      ([entry]) => {
+        // isFetchingMore is the duplicate-request guard.
+        if (entry.isIntersecting && !isFetchingMore) void fetchMore();
+      },
+      { rootMargin: "200px" },
+    );
+
+    observer.observe(node);
+
+    return () => observer.disconnect();
+  }, [hasMore, isFetchingMore, fetchMore]);
 
   const transferAction = useTransferAction();
   const controls = useTransferControls();
 
   const handleTransferAction = (
     transferId: string,
-    action: "ACCEPT" | "REJECT" | "CANCEL",
+    action: "ACCEPT" | "REJECT" | "CANCEL" | "RESUME",
+    requestId?: string,
   ) => {
-    transferAction.mutate({
-      transferId,
-      action,
+    transferAction.mutate(
+      {
+        transferId,
+        action,
+      },
+      {
+        // Answered requests leave the pending list; the invalidated transfers
+        // query picks up the new state in the main table.
+        onSuccess: () => {
+          if (requestId) removeRequest(requestId);
+        },
+      },
+    );
+  };
+
+  const handleAcceptAll = () => {
+    uniqueRequests.forEach((request) => {
+      handleTransferAction(
+        request.transfer_id,
+        "ACCEPT",
+        request.transfer_id,
+      );
     });
+  };
+
+  // The Rust side resolves the download location and shows the file there.
+  // Whatever went wrong, the toast stays a plain "File not available" — the
+  // path is not something to surface.
+  const handleOpenFile = async (fileName: string) => {
+    try {
+      await invoke("open_received_file", { fileName });
+    } catch {
+      toast.error("File not available");
+    }
   };
 
   return (
@@ -143,25 +242,44 @@ export function TransfersPage() {
         }
       />
 
-      {uniqueRequests.length > 0 && (
+      {!autoAccept && uniqueRequests.length > 0 && (
         <Card className="mb-4">
           <CardContent className="space-y-3 p-4">
-            <h3 className="text-sm font-semibold">
-              Incoming transfer requests
-            </h3>
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-semibold">
+                Incoming transfer requests
+              </h3>
+
+              {uniqueRequests.length > 1 && (
+                <Button
+                  size="sm"
+                  disabled={transferAction.isPending}
+                  onClick={handleAcceptAll}
+                >
+                  <Check className="mr-1 h-4 w-4" />
+                  Accept all
+                </Button>
+              )}
+            </div>
 
             {uniqueRequests.map((request) => (
               <div
                 key={request.id}
-                className="flex items-center justify-between rounded-lg border p-3"
+                className="flex items-center justify-between rounded-lg border border-primary/40 bg-primary/5 p-3"
               >
                 <div className="flex items-center gap-3">
-                  <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-muted">
-                    <ArrowDownToLine className="h-4 w-4" />
+                  <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-primary/10">
+                    <ArrowDownToLine className="h-4 w-4 text-primary" />
                   </div>
 
                   <div>
-                    <p className="text-sm font-medium">{request.file_name}</p>
+                    <div className="flex items-center gap-2">
+                      <p className="text-sm font-medium">{request.file_name}</p>
+
+                      <Badge variant="default" className="text-[10px]">
+                        New
+                      </Badge>
+                    </div>
 
                     <p className="text-xs text-muted-foreground">
                       {formatFileSize(request.file_size)}
@@ -173,10 +291,11 @@ export function TransfersPage() {
                   <Button
                     size="sm"
                     onClick={() => {
-                      console.log("Accept:", request.id);
-                      handleTransferAction(request.id, "ACCEPT");
-
-                      // removeRequest(request.transfer_id);
+                      handleTransferAction(
+                        request.transfer_id,
+                        "ACCEPT",
+                        request.transfer_id,
+                      );
                     }}
                   >
                     <Check className="mr-1 h-4 w-4" />
@@ -187,13 +306,11 @@ export function TransfersPage() {
                     size="sm"
                     variant="destructive"
                     onClick={() => {
-                      console.log("Reject transfer", request.transfer_id);
-                      handleTransferAction(request.id, "REJECT");
-
-                      // TODO:
-                      // invoke reject_transfer
-
-                      // removeRequest(request.transfer_id);
+                      handleTransferAction(
+                        request.transfer_id,
+                        "REJECT",
+                        request.transfer_id,
+                      );
                     }}
                   >
                     <X className="mr-1 h-4 w-4" />
@@ -233,12 +350,12 @@ export function TransfersPage() {
               {isLoading && (
                 <TableRow>
                   <TableCell colSpan={7} className="py-10 text-center">
-                    Loading transfers...
+                    <Loader2 className="mx-auto h-5 w-5 animate-spin text-muted-foreground" />
                   </TableCell>
                 </TableRow>
               )}
 
-              {isError && (
+              {isError && transfers.length === 0 && (
                 <TableRow>
                   <TableCell
                     colSpan={7}
@@ -250,7 +367,6 @@ export function TransfersPage() {
               )}
 
               {!isLoading &&
-                !isError &&
                 transfers.map((t, i) => {
                   const progress =
                     t.totalBytes > 0
@@ -272,6 +388,11 @@ export function TransfersPage() {
                     t.status === "UPLOADING" ||
                     t.status === "DOWNLOADING" ||
                     t.status === "IN_PROGRESS";
+
+                  const elapsedSeconds =
+                    (new Date(t.updatedAt).getTime() -
+                      new Date(t.createdAt).getTime()) /
+                    1000;
 
                   return (
                     <motion.tr
@@ -344,6 +465,19 @@ export function TransfersPage() {
 
                                       <span>{Math.round(progress)}%</span>
                                     </div>
+
+                                    {typeof t.speed === "number" &&
+                                      t.speed > 0 && (
+                                        <div className="flex items-center justify-between text-[11px] text-muted-foreground">
+                                          <span>{formatFileSize(t.speed)}/s</span>
+
+                                          <span>
+                                            {t.eta != null
+                                              ? `${formatDuration(t.eta)} left`
+                                              : "estimating…"}
+                                          </span>
+                                        </div>
+                                      )}
                                   </>
                                 )}
                               </div>
@@ -382,6 +516,12 @@ export function TransfersPage() {
                         <span className="text-sm text-muted-foreground">
                           {new Date(t.createdAt).toLocaleString()}
                         </span>
+
+                        {t.status === "COMPLETED" && elapsedSeconds > 0 && (
+                          <span className="block text-[11px] text-muted-foreground">
+                            Completed in {formatDuration(elapsedSeconds)}
+                          </span>
+                        )}
                       </TableCell>
 
                       <TableCell>
@@ -443,6 +583,15 @@ export function TransfersPage() {
                                 </>
                               )}
 
+                            {!t.sentByMe && t.status === "COMPLETED" && (
+                              <DropdownMenuItem
+                                onClick={() => handleOpenFile(t.fileName)}
+                              >
+                                <FolderOpen className="mr-2 h-4 w-4" />
+                                Open file location
+                              </DropdownMenuItem>
+                            )}
+
                             {t.status === "UPLOADING" && (
                               <DropdownMenuItem
                                 onClick={() =>
@@ -469,28 +618,40 @@ export function TransfersPage() {
                               </DropdownMenuItem>
                             )}
 
-                            {/* <DropdownMenuItem
-                              className="text-destructive"
-                              onClick={() =>
-                                controls.mutate({
-                                  transferId: t.id,
-                                  action: "CANCEL",
-                                })
-                              }
-                            >
-                              Cancel
-                            </DropdownMenuItem> */}
-
-                            {t.sentByMe && t.status === "PENDING" && (
+                            {((t.sentByMe &&
+                              (t.status === "PENDING" ||
+                                t.status === "INTERRUPTED")) ||
+                              CANCELLABLE_STATUSES.has(t.status)) && (
                               <DropdownMenuItem
                                 className="text-destructive"
                                 onClick={() =>
                                   handleTransferAction(t.id, "CANCEL")
                                 }
                               >
+                                <X className="mr-2 h-4 w-4" />
                                 Cancel
                               </DropdownMenuItem>
                             )}
+
+                            {/*
+                              ACCEPTED is what the control plane keeps showing
+                              when the sender's app closes before the receiver
+                              ever got a chunk: the receiver has no local
+                              download to stall-detect, so it can never report
+                              INTERRUPTED. Offering Resume lets the receiver
+                              recover from that state.
+                            */}
+                            {!t.sentByMe &&
+                              (t.status === "INTERRUPTED" ||
+                                t.status === "ACCEPTED") && (
+                                <DropdownMenuItem
+                                  onClick={() =>
+                                    handleTransferAction(t.id, "RESUME")
+                                  }
+                                >
+                                  Resume
+                                </DropdownMenuItem>
+                              )}
 
                             {t.status === "FAILED" && (
                               <DropdownMenuItem>Retry</DropdownMenuItem>
@@ -510,6 +671,20 @@ export function TransfersPage() {
                   >
                     No transfers found
                   </TableCell>
+                </TableRow>
+              )}
+
+              {isFetchingMore && (
+                <TableRow>
+                  <TableCell colSpan={7} className="py-4 text-center">
+                    <Loader2 className="mx-auto h-4 w-4 animate-spin text-muted-foreground" />
+                  </TableCell>
+                </TableRow>
+              )}
+
+              {hasMore && !isFetchingMore && (
+                <TableRow ref={loadMoreRef}>
+                  <TableCell colSpan={7} className="h-0 p-0" />
                 </TableRow>
               )}
             </TableBody>
