@@ -1244,6 +1244,9 @@ mod tests {
         assert!(!is_contained("../escape.bin"));
         assert!(!is_contained("nested/../../escape.bin"));
         assert!(!is_contained("/etc/passwd"));
+        // Drive-letter paths are only absolute on Windows; on Unix the string is
+        // a single relative component and is genuinely contained.
+        #[cfg(windows)]
         assert!(!is_contained("C:\\Windows\\system32\\evil.dll"));
     }
 
