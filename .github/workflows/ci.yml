@@ -174,10 +174,23 @@ jobs:
   # ============================================================
   # RUST
   # ============================================================
+  #
+  # Split over a matrix so the two feature configurations run in parallel.
+  # They share no compiled artifacts (different feature sets get different
+  # fingerprints), so running them sequentially in one job paid the full
+  # dependency compile twice; in parallel the wall-clock is one configuration.
   rust:
-    name: Rust
+    name: Rust (${{ matrix.config.name }})
     runs-on: ubuntu-latest
     needs: frontend
+    strategy:
+      fail-fast: false
+      matrix:
+        config:
+          - name: default
+            flags: ""
+          - name: all-features
+            flags: "--all-features"
 
     steps:
       - name: Checkout
@@ -214,28 +227,14 @@ jobs:
           esac
 
       - name: Cache Rust
-        uses: actions/cache@v4
+        uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-
-
-      # ---> ADD PUBLIC API STEPS HERE <---
-      - name: Install nightly toolchain (for public-api)
-        run: rustup toolchain install nightly --profile minimal
-
-      - name: Install cargo-public-api
-        run: cargo install cargo-public-api --locked
-
-      - name: Check public API of crates/sdk
-        run: cargo +nightly public-api --manifest-path crates/sdk/Cargo.toml -ss > /tmp/public-api.txt
-      # -----------------------------------
+          # One cache per feature configuration: the two fingerprints never
+          # share artifacts, so a shared key would only evict each other.
+          key: ${{ matrix.config.name }}
 
       - name: Formatting
+        if: matrix.config.name == 'default'
         run: cargo fmt --all --check
 
       # Linted and tested in both feature configurations, because neither is a
@@ -246,17 +245,11 @@ jobs:
       # the tamper tests and the wire-compatibility fixture.
       #
       # `06-testing-and-quality.md` §6.2 names `--all-features` for this.
-      - name: Clippy (default features)
-        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets ${{ matrix.config.flags }} -- -D warnings
 
-      - name: Clippy (all features)
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
-
-      - name: Tests (default features)
-        run: cargo test --workspace
-
-      - name: Tests (all features)
-        run: cargo test --workspace --all-features
+      - name: Tests
+        run: cargo test --workspace ${{ matrix.config.flags }}
 
       # The wire-compatibility floor (ADR-0010; `06-testing-and-quality.md`
       # §6.2). It already runs inside the `--all-features` pass above; it is
@@ -264,12 +257,14 @@ jobs:
       # installed base is broken, and that should be legible without reading
       # the whole log.
       #
-      # `--features protocol-v2` is what makes it an assertion rather than a
-      # formality: with the v2 wire compiled in, this proves the build still
-      # speaks v1 to a v1 receiver. Every later Phase 4 sub-phase must keep
-      # this green.
+      # `protocol-v2` compiled in is what makes it an assertion rather than a
+      # formality: it proves the build still speaks v1 to a v1 receiver. Run in
+      # the `all-features` leg (which includes `protocol-v2`) so it reuses the
+      # test binary the step above already built instead of compiling a third
+      # feature configuration.
       - name: Wire compatibility against the pinned v1 receiver
-        run: cargo test -p vilsend --test compat_v1 --features protocol-v2
+        if: matrix.config.name == 'all-features'
+        run: cargo test -p vilsend --test compat_v1 --all-features
 
       # The desktop shell is a consumer of `vilsend-sdk`, and of nothing below
       # it (`05-migration-plan.md`, Phase 5 acceptance: "The desktop app has no
@@ -283,11 +278,13 @@ jobs:
       # and for the same reason — a bare `grep` passes exactly when it should
       # fail.
       - name: The desktop crate must not depend on the engine
+        if: matrix.config.name == 'default'
         run: "! cargo tree -p vilsend --prefix none | grep -E '^vilsend-engine( |$)'"
 
       # Guards the guard, as above: `cargo tree -p vilsend` resolving nothing
       # would satisfy the lint for the wrong reason.
       - name: vilsend must still be in the workspace
+        if: matrix.config.name == 'default'
         run: cargo tree -p vilsend --prefix none | grep -q '^vilsend '
 
   # ============================================================
@@ -327,10 +324,12 @@ jobs:
       - name: Install a pinned nightly for rustdoc JSON
         run: rustup toolchain install nightly-2026-09-19 --profile minimal
 
+      # Prebuilt binaries: `cargo install` would compile both tools from source
+      # (several minutes) on every run.
       - name: Install cargo-public-api and cargo-semver-checks
-        run: |
-          cargo install cargo-public-api --locked
-          cargo install cargo-semver-checks --locked
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-public-api,cargo-semver-checks
 
       # The snapshot is the review-visible half. `-ss` omits *blanket* impls
       # (`impl<T> Into<T> for T` and friends, which drag every transitive

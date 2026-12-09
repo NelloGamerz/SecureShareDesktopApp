@@ -75,12 +75,6 @@ pub const MANIFEST_FILE: &str = "manifest.json";
 /// back into the manifest — and emptied — by [`store`].
 pub const CHUNK_JOURNAL_FILE: &str = "chunks.journal";
 
-/// How large the journal may grow before it is folded into the manifest.
-///
-/// A megabyte is a few thousand entries: replaying one at startup costs one
-/// read, and a transfer that reaches it rewrites its manifest once per megabyte
-/// of journal instead of once per chunk.
-
 /// How many chunk entries one journal flush may cover.
 ///
 /// Each chunk still writes its `.part` with its own fsync; this only decides
@@ -345,8 +339,7 @@ impl Manifest {
         let slots = std::mem::size_of::<(ChunkKey, ChunkEntry)>() as u64;
         let per_entry_strings = 16u64 + 64u64;
 
-        self.chunks.capacity() as u64 * slots
-            + self.chunks.len() as u64 * per_entry_strings
+        self.chunks.capacity() as u64 * slots + self.chunks.len() as u64 * per_entry_strings
     }
 
     /// The record for one chunk, if it has one. O(1).
@@ -375,7 +368,10 @@ impl Manifest {
         self.recorded_counts.clear();
 
         for entry in self.chunks.values() {
-            *self.recorded_counts.entry(file_key(&entry.file_id)).or_insert(0) += 1;
+            *self
+                .recorded_counts
+                .entry(file_key(&entry.file_id))
+                .or_insert(0) += 1;
         }
     }
 
@@ -616,11 +612,7 @@ impl Manifest {
 
     /// Every recorded entry of `file_id`, by index, for a verification pass that
     /// runs without the manifest lock.
-    pub fn file_entries(
-        &self,
-        file_id: &str,
-        total: u64,
-    ) -> Vec<(u64, ChunkEntry)> {
+    pub fn file_entries(&self, file_id: &str, total: u64) -> Vec<(u64, ChunkEntry)> {
         let file = file_key(file_id);
 
         (0..total)
@@ -1136,6 +1128,7 @@ pub async fn write_chunk_at(path: &Path, offset: u64, bytes: Vec<u8>) -> io::Res
 
         let mut file = std::fs::OpenOptions::new()
             .create(true)
+            .truncate(false)
             .write(true)
             .open(&path)?;
 
@@ -1426,8 +1419,10 @@ pub async fn verify_entries(
     let mut pruned = false;
     let mut prune = Vec::new();
 
-    let by_index: HashMap<u64, &ChunkEntry> =
-        entries.iter().map(|(index, entry)| (*index, entry)).collect();
+    let by_index: HashMap<u64, &ChunkEntry> = entries
+        .iter()
+        .map(|(index, entry)| (*index, entry))
+        .collect();
 
     for index in 0..total {
         let entry = by_index.get(&index);
@@ -1562,7 +1557,7 @@ pub async fn assembly_covers(assembly: &Path, expected_size: u64) -> bool {
 /// with the same index) keeps its fresh entry.
 pub fn apply_prune(record: &mut Manifest, file_id: &str, prune: &[(u64, ChunkEntry)]) {
     for (index, verified) in prune {
-        let unchanged = record.entry(file_id, *index).map_or(true, |current| {
+        let unchanged = record.entry(file_id, *index).is_none_or(|current| {
             current.chunk_hash == verified.chunk_hash
                 && current.chunk_length == verified.chunk_length
         });
@@ -3083,7 +3078,10 @@ mod tests {
 
         assert_eq!(reloaded.chunks.len(), 1);
         assert_eq!(
-            reloaded.entry("f-1", 0).expect("the whole line").chunk_index,
+            reloaded
+                .entry("f-1", 0)
+                .expect("the whole line")
+                .chunk_index,
             0
         );
     }
@@ -3295,10 +3293,7 @@ mod tests {
         apply_prune(&mut manifest, "f-1", &snapshot);
 
         assert_eq!(
-            manifest
-                .entry("f-1", 0)
-                .expect("still recorded")
-                .chunk_hash,
+            manifest.entry("f-1", 0).expect("still recorded").chunk_hash,
             sha256_hex(b"retried")
         );
     }

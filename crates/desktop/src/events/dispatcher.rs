@@ -7,9 +7,9 @@ use crate::models::TransferMetadata;
 use crate::transfer::manager::UploadManager;
 use crate::transfer::transport_manifest::{self, TransportManifest};
 use crate::transfer::writer::ReceiverState;
-use vilsend_core::TransportKind;
 use crate::websocket::WebSocketManager;
 use crate::{error::AppError, transfer::manager::TransferEvent};
+use vilsend_core::TransportKind;
 // use crate::websocket::ServerCommand;
 pub use crate::websocket::{server_command::TransferRequestPayload, ServerCommand};
 
@@ -222,9 +222,7 @@ impl EventDispatcher {
                         .ok()
                         .and_then(|guard| guard.clone())
                         .ok_or_else(|| {
-                            AppError::internal(format!(
-                                "cancel transfer failed: {cancel_error}"
-                            ))
+                            AppError::internal(format!("cancel transfer failed: {cancel_error}"))
                         })?;
 
                     receiver

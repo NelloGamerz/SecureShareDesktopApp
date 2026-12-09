@@ -205,7 +205,10 @@ mod tests {
         assert!(!paths[0].available);
         assert!(!paths[1].available);
         assert!(paths[2].available);
-        assert_eq!(paths[2].endpoint.as_deref(), Some("https://relay.example/t/1"));
+        assert_eq!(
+            paths[2].endpoint.as_deref(),
+            Some("https://relay.example/t/1")
+        );
     }
 
     #[test]
@@ -218,7 +221,10 @@ mod tests {
         let paths = paths(Some(&manifest), None);
 
         assert!(paths[0].available);
-        assert_eq!(paths[0].endpoint.as_deref(), Some("http://192.168.1.5:9443"));
+        assert_eq!(
+            paths[0].endpoint.as_deref(),
+            Some("http://192.168.1.5:9443")
+        );
         assert!(!paths[1].available);
     }
 
@@ -231,7 +237,11 @@ mod tests {
         let paths = paths(Some(&manifest), None);
 
         assert!(paths[1].available);
-        assert!(paths[1].reason.as_deref().unwrap().contains("dials only LAN"));
+        assert!(paths[1]
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains("dials only LAN"));
     }
 
     #[test]

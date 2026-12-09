@@ -19,7 +19,7 @@ use crate::state::AuthState;
 use crate::websocket::{
     heartbeat::heartbeat_loop, reconnect::backoff_delay, WebSocketClient, WebSocketSender,
 };
- 
+
 /// Counts live manager tasks during tests, so an orphaned task is observable.
 #[cfg(test)]
 static LIVE_TASKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -580,7 +580,11 @@ mod tests {
 
         // A repeated start is a no-op: same task, still one connection.
         manager.start(device.clone()).await.expect("repeated start");
-        assert_eq!(task_id(&manager).await, first, "repeated start must reuse the task");
+        assert_eq!(
+            task_id(&manager).await,
+            first,
+            "repeated start must reuse the task"
+        );
         assert_eq!(live_tasks(), 1);
 
         manager.stop().await.expect("stop");
@@ -592,7 +596,11 @@ mod tests {
         manager.start(device.clone()).await.expect("restart");
         tokio::task::yield_now().await;
         assert!(manager.is_running().await);
-        assert_ne!(task_id(&manager).await, first, "a restart must spawn a fresh task");
+        assert_ne!(
+            task_id(&manager).await,
+            first,
+            "a restart must spawn a fresh task"
+        );
         assert_eq!(live_tasks(), 1);
         manager.stop().await.expect("final stop");
 
@@ -602,8 +610,11 @@ mod tests {
         }
         manager.stop().await.expect("settle");
         tokio::task::yield_now().await;
-        assert_eq!(live_tasks(), 0, "concurrent start/stop must leave no task running");
+        assert_eq!(
+            live_tasks(),
+            0,
+            "concurrent start/stop must leave no task running"
+        );
         assert!(!manager.is_running().await);
     }
 }
-

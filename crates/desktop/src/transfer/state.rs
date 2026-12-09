@@ -212,10 +212,8 @@ impl UploadState {
             return false;
         };
 
-        let inserted = lock_or_recover(&self.completed, "completed").insert((
-            file_id.to_string(),
-            chunk_index,
-        ));
+        let inserted = lock_or_recover(&self.completed, "completed")
+            .insert((file_id.to_string(), chunk_index));
 
         if inserted {
             self.uploaded_bytes.fetch_add(length, Ordering::Relaxed);

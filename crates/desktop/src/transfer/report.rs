@@ -407,9 +407,7 @@ impl ResourceSampler {
                 let memory = process.memory();
                 let cpu = process.cpu_usage();
 
-                inner
-                    .current_memory_bytes
-                    .store(memory, Ordering::Relaxed);
+                inner.current_memory_bytes.store(memory, Ordering::Relaxed);
                 inner.peak_memory_bytes.fetch_max(memory, Ordering::Relaxed);
 
                 let milli_percent = (cpu * 1000.0).max(0.0) as u64;
@@ -1077,8 +1075,16 @@ impl Telemetry {
 
         self.recv_timed_chunks.fetch_add(1, Ordering::Relaxed);
 
-        record_phase(&self.recv_lock_wait_ns, &self.recv_lock_wait_latency, lock_wait);
-        record_phase(&self.recv_part_write_ns, &self.recv_part_write_latency, part_write);
+        record_phase(
+            &self.recv_lock_wait_ns,
+            &self.recv_lock_wait_latency,
+            lock_wait,
+        );
+        record_phase(
+            &self.recv_part_write_ns,
+            &self.recv_part_write_latency,
+            part_write,
+        );
         record_phase(&self.recv_journal_ns, &self.recv_journal_latency, journal);
         record_phase(&self.recv_accept_ns, &self.recv_accept_latency, accept);
     }
@@ -1152,12 +1158,7 @@ impl Telemetry {
 
     /// The receiver's own manifest size and lookup cost, for its report. The
     /// sender gets the same numbers on the chunk headers instead.
-    pub fn set_manifest_totals(
-        &self,
-        chunks: u32,
-        memory_bytes: u64,
-        lookups: LatencySummary,
-    ) {
+    pub fn set_manifest_totals(&self, chunks: u32, memory_bytes: u64, lookups: LatencySummary) {
         *self
             .manifest_totals
             .lock()
@@ -1294,7 +1295,10 @@ impl Telemetry {
         let bytes = self.plaintext_bytes.load(Ordering::Relaxed);
 
         let (latency_count, latency_sum) = {
-            let histogram = self.latency.lock().expect("telemetry latency lock poisoned");
+            let histogram = self
+                .latency
+                .lock()
+                .expect("telemetry latency lock poisoned");
 
             (histogram.count, histogram.sum_ns)
         };
@@ -1754,11 +1758,7 @@ impl Telemetry {
     ///
     /// Set once, at start, from what the sender chose and the manifest it chose
     /// from. The receiver never learns either, so its report leaves them null.
-    pub fn set_transport(
-        &self,
-        transport: Option<String>,
-        manifest: Option<serde_json::Value>,
-    ) {
+    pub fn set_transport(&self, transport: Option<String>, manifest: Option<serde_json::Value>) {
         *self
             .transport
             .lock()
@@ -1908,12 +1908,9 @@ impl Telemetry {
                 "incomplete"
             };
 
-            let precompressed = descriptor
-                .relative_path
-                .as_deref()
-                .map_or(false, |path| {
-                    crate::transfer::compression::is_precompressed(Path::new(path))
-                });
+            let precompressed = descriptor.relative_path.as_deref().is_some_and(|path| {
+                crate::transfer::compression::is_precompressed(Path::new(path))
+            });
 
             files.push(FileReport {
                 file_id: descriptor.file_id.clone(),
@@ -2677,8 +2674,7 @@ mod tests {
         assert_eq!(json["transport"], "LAN");
         assert_eq!(json["transport_manifest"]["capabilities"]["lan"], true);
         assert_eq!(
-            json["transport_manifest"]["lan"]["endpoints"][0]["ip"],
-            "192.168.1.5",
+            json["transport_manifest"]["lan"]["endpoints"][0]["ip"], "192.168.1.5",
             "the manifest is recorded verbatim, not summarised"
         );
 
