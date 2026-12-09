@@ -1,3 +1,4 @@
+import { invoke } from "@tauri-apps/api/core";
 import { api } from "@/lib/api";
 import { getDeviceIdentifier } from "@/services/getDeviceInfo";
 
@@ -9,6 +10,7 @@ export type TransferStatus =
   | "IN_PROGRESS"
   | "COMPLETED"
   | "FAILED"
+  | "INTERRUPTED"
   | "CANCELLED"
   | "UPLOADING"
   | "DOWNLOADING"
@@ -17,7 +19,7 @@ export type TransferStatus =
   | "WAITING_SENDER"
   | "HANDSHAKING";
 
-export type TransferAction = "ACCEPT" | "REJECT" | "CANCEL";
+export type TransferAction = "ACCEPT" | "REJECT" | "CANCEL" | "RESUME";
 
 export type NetworkType = "LAN" | "REMOTE";
 
@@ -38,6 +40,11 @@ export interface TransferResponse {
   updatedAt: string;
   uploadedBytes: number;
   totalBytes: number;
+  // Live fields; the REST payload does not carry them — the transfer-progress
+  // listener fills them in while a transfer is running.
+  percentage?: number;
+  speed?: number; // bytes per second
+  eta?: number | null; // seconds remaining
 }
 
 /**
@@ -71,25 +78,110 @@ export async function createTransfer(
   return data;
 }
 
-export async function getMyTransfers(): Promise<TransferResponse[]> {
-  const { data } = await api.get<TransferResponse[]>("/transfers");
+export interface TransfersPage {
+  items: TransferResponse[];
+  nextCursor: string | null;
+  hasMore: boolean;
+}
 
-  const deviceIdentifier = await getDeviceIdentifier();
+// Statuses the control plane treats as finished. A locally recorded
+// interruption must never override one of these.
+const FINISHED_STATUSES = new Set<TransferStatus>([
+  "COMPLETED",
+  "CANCELLED",
+  "FAILED",
+  "INTERRUPTED",
+]);
 
-  return data.map((transfer) => ({
-    ...transfer,
+/**
+ * Transfers this device stopped because the sender went silent.
+ *
+ * The control plane is not told to change the status, so a refetch or a
+ * refresh would otherwise show an interrupted transfer as ACCEPTED again and
+ * lose its Resume action.
+ */
+async function locallyInterrupted(): Promise<Set<string>> {
+  try {
+    return new Set(await invoke<string[]>("interrupted_transfers"));
+  } catch {
+    // An older build has no such command; the live event still covers it.
+    return new Set();
+  }
+}
 
-    // The current device is the sender only when its stored identifier
-    // matches the device the backend recorded as the sender.
-    sentByMe: transfer.senderDeviceId === deviceIdentifier,
-  }));
+export async function getMyTransfers(cursor?: string): Promise<TransfersPage> {
+  const { data } = await api.get<TransfersPage>("/transfers", {
+    params: cursor ? { cursor } : undefined,
+  });
+
+  const [deviceIdentifier, interrupted] = await Promise.all([
+    getDeviceIdentifier(),
+    locallyInterrupted(),
+  ]);
+
+  return {
+    ...data,
+    items: data.items.map((transfer) => {
+      // The current device is the sender only when its stored identifier
+      // matches the device the backend recorded as the sender.
+      const sentByMe = transfer.senderDeviceId === deviceIdentifier;
+
+      return {
+        ...transfer,
+
+        sentByMe,
+
+        status:
+          !sentByMe &&
+          interrupted.has(transfer.id) &&
+          !FINISHED_STATUSES.has(transfer.status)
+            ? "INTERRUPTED"
+            : transfer.status,
+      };
+    }),
+  };
 }
 
 export async function updateTransferStatus(
   transferId: string,
   action: TransferAction,
+  transportManifest?: unknown,
+  receivedChunks?: number,
 ): Promise<void> {
   await api.patch(`/transfers/${transferId}`, {
     action,
+    // Always present on ACCEPT; `undefined` is dropped by JSON.stringify for
+    // REJECT/CANCEL, which never probe. Never omit it here — an empty-but-valid
+    // manifest is what tells the backend the receiver looked.
+    transport_manifest: transportManifest,
+    // Set on a receiver's RESUME so the sender can continue from what this
+    // device already holds. Dropped for every other action.
+    received_chunks: receivedChunks,
   });
+}
+
+/**
+ * Accepts a pending transfer. The transport probe must never block accepting,
+ * so a failure (or an older build without the command) still sends a valid,
+ * empty manifest — the backend records "present but empty" differently from
+ * "missing".
+ */
+export async function acceptTransfer(transferId: string): Promise<void> {
+  let transportManifest: unknown;
+
+  try {
+    transportManifest = await invoke("build_transport_manifest");
+  } catch {
+    transportManifest = {
+      manifest_version: 1,
+      capabilities: {
+        p2p: false,
+        lan: false,
+        ble: false,
+        preferred_order: [],
+      },
+    };
+  }
+
+  return updateTransferStatus(transferId, "ACCEPT", transportManifest);
 }
