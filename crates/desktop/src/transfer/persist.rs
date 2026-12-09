@@ -475,11 +475,7 @@ impl TransferStore {
     ///
     /// Appended as a single line so a crash can at worst leave a partial last
     /// line, which [`Self::load_sent`] skips — that chunk is offered again.
-    pub async fn append_sent(
-        &self,
-        transfer_id: &str,
-        chunk: &PersistedChunk,
-    ) -> io::Result<()> {
+    pub async fn append_sent(&self, transfer_id: &str, chunk: &PersistedChunk) -> io::Result<()> {
         use tokio::io::AsyncWriteExt;
 
         fs::create_dir_all(&self.state_dir).await?;

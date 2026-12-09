@@ -441,8 +441,7 @@ pub fn run() {
              */
             tauri::async_runtime::spawn(async move {
                 loop {
-                    tokio::time::sleep(transfer::constants::DOWNLOAD_STALL_CHECK_INTERVAL)
-                        .await;
+                    tokio::time::sleep(transfer::constants::DOWNLOAD_STALL_CHECK_INTERVAL).await;
 
                     for transfer_id in watchdog_state
                         .interrupt_stalled(transfer::constants::DOWNLOAD_STALL_TIMEOUT)

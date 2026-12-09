@@ -363,8 +363,7 @@ impl HttpClient {
 
         match device_token {
             Some(device_token) => {
-                let (name, value) =
-                    crate::transfer::auth::encode_presentation_header(device_token);
+                let (name, value) = crate::transfer::auth::encode_presentation_header(device_token);
                 request = request.header(name, value);
             }
 

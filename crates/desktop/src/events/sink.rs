@@ -63,16 +63,22 @@ impl ProgressBuffer {
     fn insert(&mut self, progress: TransferProgress) -> Option<TransferProgress> {
         let transfer_id = progress.transfer_id.clone();
 
-        let entry = self.pending.entry(transfer_id.clone()).or_insert_with(|| Pending {
-            progress: progress.clone(),
-            samples: 0,
-        });
+        let entry = self
+            .pending
+            .entry(transfer_id.clone())
+            .or_insert_with(|| Pending {
+                progress: progress.clone(),
+                samples: 0,
+            });
 
         entry.progress = progress;
         entry.samples += 1;
 
         if entry.samples >= PROGRESS_BATCH_CHUNKS {
-            return self.pending.remove(&transfer_id).map(|pending| pending.progress);
+            return self
+                .pending
+                .remove(&transfer_id)
+                .map(|pending| pending.progress);
         }
 
         None
@@ -202,7 +208,10 @@ mod tests {
             .insert(progress("t-1", 15))
             .expect("the sixteenth sample makes the batch due");
 
-        assert_eq!(flushed.uploaded_bytes, 15, "the newest sample is the one sent");
+        assert_eq!(
+            flushed.uploaded_bytes, 15,
+            "the newest sample is the one sent"
+        );
         assert!(buffer.take().is_empty(), "the flush drained that transfer");
     }
 
