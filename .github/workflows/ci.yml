@@ -326,11 +326,10 @@ jobs:
 
       # Prebuilt binaries: `cargo install` would compile both tools from source
       # (several minutes) on every run.
-      - name: Install cargo-public-api
-        uses: taiki-e/install-action@cargo-public-api
-
-      - name: Install cargo-semver-checks
-        uses: taiki-e/install-action@cargo-semver-checks
+      - name: Install cargo-public-api and cargo-semver-checks
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-public-api,cargo-semver-checks
 
       # The snapshot is the review-visible half. `-ss` omits *blanket* impls
       # (`impl<T> Into<T> for T` and friends, which drag every transitive
