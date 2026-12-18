@@ -1,6 +1,7 @@
 import { Outlet } from 'react-router-dom';
 import { Sidebar } from './sidebar';
 import { TopNavbar } from './top-navbar';
+import { IncomingTransferPopup } from '@/features/transfers/incoming-transfer-popup';
 
 export function AppLayout() {
   return (
@@ -12,6 +13,7 @@ export function AppLayout() {
           <Outlet />
         </main>
       </div>
+      <IncomingTransferPopup />
     </div>
   );
 }

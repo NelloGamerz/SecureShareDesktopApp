@@ -306,6 +306,10 @@ export function useDesktopServices() {
           useTransferRequestStore.getState().addRequest(request);
         }
 
+        // The event carries only one file; pull the full pending list so every
+        // file of a multi-file send is in the popup straight away.
+        void queryClient.invalidateQueries({ queryKey: ["transfers"] });
+
         useNotificationStore.getState().addNotification({
           id: crypto.randomUUID(),
           kind: "transfer",
@@ -317,6 +321,7 @@ export function useDesktopServices() {
             : `${request.file_name} transfer request received`,
           timestamp: "Just now",
           read: false,
+          transferId: request.transfer_id,
         });
 
         // Auto-accept failures fall back to the manual pending list.
