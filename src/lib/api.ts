@@ -86,7 +86,8 @@ api.interceptors.response.use(
       method !== "head" &&
       !isBusinessFailure(response.data)
     ) {
-      toast.success(successMessage(response.data));
+      // Keep success toasts away from the bottom-right transfer popup.
+      toast.success(successMessage(response.data), { position: "top-center" });
     }
 
     return response;

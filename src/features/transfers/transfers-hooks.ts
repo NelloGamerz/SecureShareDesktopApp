@@ -55,12 +55,13 @@ export function useCreateTransfer() {
   });
 }
 
-export function useTransfers() {
+export function useTransfers(enabled = true) {
   const queryClient = useQueryClient();
 
   const query = useInfiniteQuery({
     queryKey: ["transfers"],
     queryFn: ({ pageParam }) => getMyTransfers(pageParam),
+    enabled,
     initialPageParam: undefined as string | undefined,
     // No next cursor (or hasMore === false) means stop paging.
     getNextPageParam: (lastPage) =>
