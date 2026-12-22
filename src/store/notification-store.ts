@@ -14,6 +14,7 @@ export interface AppNotification {
   description: string;
   timestamp: string;
   read: boolean;
+  transferId?: string;
 }
 
 interface NotificationState {
@@ -22,6 +23,7 @@ interface NotificationState {
   addNotification: (notification: AppNotification) => void;
   markAllRead: () => void;
   markRead: (id: string) => void;
+  markTransferRead: (transferId: string) => void;
   clearAll: () => void;
 }
 
@@ -47,6 +49,13 @@ export const useNotificationStore = create<NotificationState>((set, get) => ({
     set((s) => ({
       notifications: s.notifications.map((n) =>
         n.id === id ? { ...n, read: true } : n,
+      ),
+    })),
+
+  markTransferRead: (transferId) =>
+    set((s) => ({
+      notifications: s.notifications.map((n) =>
+        n.transferId === transferId ? { ...n, read: true } : n,
       ),
     })),
 
