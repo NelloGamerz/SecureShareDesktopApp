@@ -491,6 +491,7 @@ async fn a_v2_sealed_chunk_is_rejected_by_a_v1_receiver() {
             &job,
             sealed.ciphertext,
             sealed.nonce.to_vec(),
+            compression::ChunkEncoding::Identity,
         )
         .await;
 
