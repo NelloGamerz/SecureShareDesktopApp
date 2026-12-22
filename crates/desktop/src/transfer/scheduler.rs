@@ -494,7 +494,10 @@ fn note_outcome(
     let error = match finished {
         Ok(Ok(())) => return,
 
-        Ok(Err(ChunkFailure::Fatal { message, interrupted })) => RunError {
+        Ok(Err(ChunkFailure::Fatal {
+            message,
+            interrupted,
+        })) => RunError {
             message,
             interrupted,
         },

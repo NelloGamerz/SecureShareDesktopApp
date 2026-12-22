@@ -114,7 +114,11 @@ pub fn empty_manifest() -> serde_json::Value {
 pub async fn build_manifest() -> serde_json::Value {
     let manifest = probe().await;
     let lan_available = manifest.capabilities.as_ref().is_some_and(|caps| caps.lan);
-    let endpoints = manifest.lan.as_ref().map(|lan| lan.endpoints.len()).unwrap_or(0);
+    let endpoints = manifest
+        .lan
+        .as_ref()
+        .map(|lan| lan.endpoints.len())
+        .unwrap_or(0);
 
     tracing::info!(
         "accept manifest: caps={lan},{p2p},{ble} lan_endpoints={endpoints}",
@@ -132,7 +136,11 @@ pub async fn build_manifest() -> serde_json::Value {
         }
     };
 
-    if serde_json::to_vec(&value).map(|bytes| bytes.len()).unwrap_or(0) > MANIFEST_LIMIT_BYTES {
+    if serde_json::to_vec(&value)
+        .map(|bytes| bytes.len())
+        .unwrap_or(0)
+        > MANIFEST_LIMIT_BYTES
+    {
         tracing::warn!("transport manifest exceeds 16 KiB; sending an empty one");
         return empty_manifest();
     }
@@ -180,9 +188,24 @@ pub async fn probe() -> TransportManifest {
 /// loopback pseudo-adapters, container bridges, hypervisor host-only switches
 /// and tunnel/tap devices. Matched case-insensitively.
 const UNSUITABLE_INTERFACE_MARKERS: &[&str] = &[
-    "loopback", "pseudo", "docker", "veth", "br-", "virbr", "vmnet", "vboxnet",
-    "vethernet", "hyper-v", "virtual", "wsl", "tap", "tun", "utun", "awdl",
-    "llw", "bluetooth",
+    "loopback",
+    "pseudo",
+    "docker",
+    "veth",
+    "br-",
+    "virbr",
+    "vmnet",
+    "vboxnet",
+    "vethernet",
+    "hyper-v",
+    "virtual",
+    "wsl",
+    "tap",
+    "tun",
+    "utun",
+    "awdl",
+    "llw",
+    "bluetooth",
 ];
 
 async fn probe_lan() -> Option<LanSection> {
@@ -375,11 +398,7 @@ pub async fn select(manifest: &TransportManifest) -> Option<SelectedTransport> {
 /// a direct dial that answers is stronger evidence than a guessed /24.
 async fn lan_reachable(ip: &str, port: u16) -> bool {
     matches!(
-        tokio::time::timeout(
-            LAN_DIAL_TIMEOUT,
-            tokio::net::TcpStream::connect((ip, port))
-        )
-        .await,
+        tokio::time::timeout(LAN_DIAL_TIMEOUT, tokio::net::TcpStream::connect((ip, port))).await,
         Ok(Ok(_))
     )
 }
@@ -427,8 +446,7 @@ mod tests {
 
     #[test]
     fn an_empty_manifest_has_no_capabilities() {
-        let manifest: TransportManifest =
-            serde_json::from_value(serde_json::json!({})).unwrap();
+        let manifest: TransportManifest = serde_json::from_value(serde_json::json!({})).unwrap();
 
         assert!(tokio::runtime::Runtime::new()
             .unwrap()
@@ -453,9 +471,7 @@ mod tests {
 
     #[test]
     fn a_probed_manifest_always_carries_capabilities() {
-        let manifest = tokio::runtime::Runtime::new()
-            .unwrap()
-            .block_on(probe());
+        let manifest = tokio::runtime::Runtime::new().unwrap().block_on(probe());
         let capabilities = manifest
             .capabilities
             .expect("capabilities are always present");
@@ -483,7 +499,10 @@ mod tests {
             ("Wi-Fi".to_owned(), v4(192, 168, 1, 20)),
             ("Loopback Pseudo-Interface 1".to_owned(), v4(127, 0, 0, 1)),
             ("vEthernet (Default Switch)".to_owned(), v4(172, 20, 0, 1)),
-            ("VMware Network Adapter VMnet8".to_owned(), v4(192, 168, 56, 1)),
+            (
+                "VMware Network Adapter VMnet8".to_owned(),
+                v4(192, 168, 56, 1),
+            ),
             // APIPA: no DHCP lease, nothing to reach.
             ("Wi-Fi".to_owned(), v4(169, 254, 10, 2)),
             // Public: not a LAN endpoint.

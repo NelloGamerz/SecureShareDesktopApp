@@ -55,9 +55,7 @@ use crate::transfer::{
     constants::LEGACY_CHUNK_SIZE,
     crypto,
     errors::{Result, TransferError},
-    http_client::{
-        HttpClient, ReceiverKey, ReceiverTimings, SessionStart, TransferResumeResponse,
-    },
+    http_client::{HttpClient, ReceiverKey, ReceiverTimings, SessionStart, TransferResumeResponse},
     integrity::ExpectedTransfer,
     persist::PersistedChunk,
 };
@@ -566,7 +564,13 @@ impl ProtocolSession for LegacyV1Session {
 
                 let encrypted = crypto::encrypt_chunk_in_place(&key, body);
 
-                (encrypted, body_bytes, compress, cpu_started.elapsed(), encoding)
+                (
+                    encrypted,
+                    body_bytes,
+                    compress,
+                    cpu_started.elapsed(),
+                    encoding,
+                )
             })
             .await
             .map_err(|error| {
@@ -678,8 +682,8 @@ impl FailoverV1Session {
     ) -> Self {
         let token = token.into();
         let first = routes.first().cloned().unwrap_or_default();
-        let initial = LegacyV1Session::to(first, token.clone())
-            .with_device_token(device_token.clone());
+        let initial =
+            LegacyV1Session::to(first, token.clone()).with_device_token(device_token.clone());
 
         Self {
             routes,

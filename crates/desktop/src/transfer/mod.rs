@@ -32,6 +32,9 @@ pub mod integrity;
 pub mod manager;
 pub mod manifest;
 pub mod merger;
+/// The live network-path report written at start and kept current while a
+/// transfer runs.
+pub mod network_report;
 pub mod persist;
 pub mod progress;
 /// The per-transfer performance report: what the transfer did, written down
@@ -42,9 +45,6 @@ pub mod report;
 #[cfg(test)]
 mod resumability_tests;
 pub mod resume;
-/// The live network-path report written at start and kept current while a
-/// transfer runs.
-pub mod network_report;
 pub mod retry;
 pub mod scanner;
 pub mod scheduler;

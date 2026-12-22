@@ -2,14 +2,12 @@ use crate::models::chunk::ChunkJob;
 use crate::services::local_transfer_file_service::LocalTransferFileService;
 use crate::transfer::http_client::SessionStart;
 use crate::transfer::integrity::{self, ExpectedTransfer};
-use crate::transfer::persist::{PersistedChunk, PersistedTransfer, TransferSecrets, TransferStore};
 use crate::transfer::network_report;
+use crate::transfer::persist::{PersistedChunk, PersistedTransfer, TransferSecrets, TransferStore};
 use crate::transfer::report;
 use crate::transfer::resume;
+use crate::transfer::session::{FailoverV1Session, LegacyV1Session, OpenRequest, ProtocolSession};
 use crate::transfer::transport_manifest::TransportManifest;
-use crate::transfer::session::{
-    FailoverV1Session, LegacyV1Session, OpenRequest, ProtocolSession,
-};
 use crate::{
     models::transfer::{TransferMetadata, TransferStatus, TransferStatusResponse},
     transfer::{
@@ -558,9 +556,10 @@ impl UploadManager {
             network_report: Mutex::new(network),
         });
 
-        state
-            .report
-            .set_transport(metadata.transport.clone(), metadata.transport_manifest.clone());
+        state.report.set_transport(
+            metadata.transport.clone(),
+            metadata.transport_manifest.clone(),
+        );
 
         let response = state.snapshot();
         self.transfers_for_start()?
@@ -2935,7 +2934,10 @@ mod resume_tests {
          */
         let record = store.load("t-1").await.expect("the record");
         store.remove("t-1").await.expect("removing");
-        store.save(&record).await.expect("re-saving the record alone");
+        store
+            .save(&record)
+            .await
+            .expect("re-saving the record alone");
 
         /*
          * `start` is the path that runs. It fails here only because this

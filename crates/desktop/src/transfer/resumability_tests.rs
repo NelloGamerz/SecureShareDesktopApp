@@ -448,9 +448,7 @@ impl Sender {
 
             if matches!(
                 status.status,
-                TransferStatus::Completed
-                    | TransferStatus::Failed
-                    | TransferStatus::Interrupted
+                TransferStatus::Completed | TransferStatus::Failed | TransferStatus::Interrupted
             ) {
                 return status;
             }
@@ -1190,8 +1188,7 @@ async fn a_silent_receiver_marks_the_transfer_interrupted_and_keeps_its_parts() 
     *download
         .last_activity
         .lock()
-        .expect("activity lock poisoned") =
-        std::time::Instant::now() - Duration::from_secs(3_600);
+        .expect("activity lock poisoned") = std::time::Instant::now() - Duration::from_secs(3_600);
 
     assert_eq!(
         receiver
@@ -1650,9 +1647,7 @@ async fn a_second_transfer_starts_after_the_first_one_finishes() {
 
             if matches!(
                 status.status,
-                TransferStatus::Completed
-                    | TransferStatus::Failed
-                    | TransferStatus::Interrupted
+                TransferStatus::Completed | TransferStatus::Failed | TransferStatus::Interrupted
             ) {
                 settled = Some(status);
                 break;

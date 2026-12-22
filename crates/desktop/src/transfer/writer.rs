@@ -1,8 +1,7 @@
 use crate::{
     models::{progress, transfer::TransferStatus},
     transfer::{
-        auth,
-        chunk_sink, cleanup,
+        auth, chunk_sink, cleanup,
         compression::{self, ChunkEncoding},
         constants::{MAX_CHUNK_BYTES_HEADER, MAX_CHUNK_SIZE},
         crypto,
@@ -439,24 +438,18 @@ impl ReceiverState {
             .expect("receiver manifest-stats map poisoned");
 
         Arc::clone(
-            counters
-                .entry(transfer_id.to_owned())
-                .or_insert_with(|| {
-                    Arc::new(ManifestStats {
-                        lookups: std::sync::Mutex::new(
-                            crate::transfer::report::LatencyHistogram::default(),
-                        ),
-                    })
-                }),
+            counters.entry(transfer_id.to_owned()).or_insert_with(|| {
+                Arc::new(ManifestStats {
+                    lookups: std::sync::Mutex::new(
+                        crate::transfer::report::LatencyHistogram::default(),
+                    ),
+                })
+            }),
         )
     }
 
     /// Time one manifest lookup or insert. The histogram is per transfer.
-    pub(crate) fn record_manifest_lookup(
-        &self,
-        transfer_id: &str,
-        elapsed: std::time::Duration,
-    ) {
+    pub(crate) fn record_manifest_lookup(&self, transfer_id: &str, elapsed: std::time::Duration) {
         self.manifest_stats(transfer_id)
             .lookups
             .lock()
@@ -520,13 +513,7 @@ impl ReceiverState {
     /// How many journal entries are buffered for this transfer. Cheap: one
     /// lock read, no disk.
     pub(crate) async fn journal_pending(&self, transfer_id: &str) -> u32 {
-        let journal = {
-            self.journals
-                .lock()
-                .await
-                .get(transfer_id)
-                .map(Arc::clone)
-        };
+        let journal = { self.journals.lock().await.get(transfer_id).map(Arc::clone) };
 
         match journal {
             Some(journal) => journal.pending_len().await,
@@ -830,10 +817,7 @@ impl ReceiverState {
                 &download,
                 TransferStatus::Interrupted,
                 Some("stall"),
-                Some(format!(
-                    "no chunk received for {}s",
-                    timeout.as_secs()
-                )),
+                Some(format!("no chunk received for {}s", timeout.as_secs())),
                 None,
             )
             .await;
@@ -959,12 +943,7 @@ async fn absorb_expected(
      * must not interleave with an append from an arriving chunk.
      */
     if let Err(error) = state
-        .store_manifest(
-            transfer_id,
-            &state.transfer_dir(transfer_id),
-            &known,
-            false,
-        )
+        .store_manifest(transfer_id, &state.transfer_dir(transfer_id), &known, false)
         .await
     {
         tracing::warn!(
@@ -1028,9 +1007,8 @@ pub async fn start_transfer(
                 .and_then(auth::presented_bearer);
 
             let verified = (|| {
-                let token = presented.ok_or_else(|| {
-                    auth::AuthError::Decode("missing device auth header".into())
-                })?;
+                let token = presented
+                    .ok_or_else(|| auth::AuthError::Decode("missing device auth header".into()))?;
                 let public_key = state
                     .server_keys
                     .public_key(&expected.server_key_id)
@@ -1040,10 +1018,8 @@ pub async fn start_transfer(
                             expected.server_key_id
                         ))
                     })?;
-                let transfer_id =
-                    uuid::Uuid::parse_str(&request.transfer_id).map_err(|error| {
-                        auth::AuthError::Decode(format!("transfer id: {error}"))
-                    })?;
+                let transfer_id = uuid::Uuid::parse_str(&request.transfer_id)
+                    .map_err(|error| auth::AuthError::Decode(format!("transfer id: {error}")))?;
 
                 auth::verify_sender_token(
                     token,
