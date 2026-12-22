@@ -61,7 +61,7 @@ const PRECOMPRESSED_EXTENSIONS: &[&str] = &[
 pub fn is_precompressed(path: &Path) -> bool {
     path.extension()
         .and_then(|extension| extension.to_str())
-        .map_or(false, |extension| {
+        .is_some_and(|extension| {
             PRECOMPRESSED_EXTENSIONS
                 .iter()
                 .any(|known| extension.eq_ignore_ascii_case(known))
