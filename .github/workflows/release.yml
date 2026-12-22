@@ -388,7 +388,7 @@ jobs:
       # COPY APP MANIFEST
       #
       # SOURCE:
-      # crates/desktop/msix/AppManifest.xml
+      # crates/desktop/msix/AppxManifest.xml
       #
       # DESTINATION:
       # msix-package/AppxManifest.xml
@@ -396,7 +396,7 @@ jobs:
       - name: Prepare AppxManifest.xml
         shell: pwsh
         run: |
-          $manifestSource = Join-Path $PWD "crates\desktop\msix\AppManifest.xml"
+          $manifestSource = Join-Path $PWD "crates\desktop\msix\AppxManifest.xml"
           $manifestDestination = Join-Path $env:MSIX_PACKAGE_ROOT "AppxManifest.xml"
 
           Write-Host "Manifest source:"
@@ -407,16 +407,16 @@ jobs:
           Write-Host $manifestDestination
 
           if (-not (Test-Path -LiteralPath $manifestSource)) {
-            Write-Error "AppManifest.xml was not found at:"
+            Write-Error "AppxManifest.xml was not found at:"
             Write-Error $manifestSource
 
             Write-Host ""
-            Write-Host "Searching repository for AppManifest.xml..."
+            Write-Host "Searching repository for AppxManifest.xml..."
 
             Get-ChildItem `
               -Path $PWD `
               -Recurse `
-              -Filter "AppManifest.xml" `
+              -Filter "AppxManifest.xml" `
               -File |
               ForEach-Object {
                 Write-Host "Found:"
@@ -432,7 +432,7 @@ jobs:
             -Force
 
           Write-Host ""
-          Write-Host "Copied AppManifest.xml successfully."
+          Write-Host "Copied AppxManifest.xml successfully."
 
           # --------------------------------------------------------
           # UPDATE PACKAGE VERSION
@@ -444,7 +444,7 @@ jobs:
           $identity = $manifest.Package.Identity
 
           if (-not $identity) {
-            Write-Error "Could not find Package/Identity in AppManifest.xml"
+            Write-Error "Could not find Package/Identity in AppxManifest.xml"
             exit 1
           }
 
