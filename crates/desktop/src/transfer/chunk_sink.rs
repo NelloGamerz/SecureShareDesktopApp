@@ -1101,13 +1101,19 @@ pub(crate) fn is_contained(relative_path: &str) -> bool {
      * contained-relative-path this receiver requires. `docs/FILE_TRANSFER.md`
      * describes the intent as rejecting "absolute paths and `..`"; this is that
      * intent, made true on both platforms.
+     *
+     * A Windows separator is refused on every host: on Unix `C:\...` parses as
+     * one ordinary filename, but it is still a foreign absolute path that must
+     * not be accepted as contained.
      */
-    path.components().all(|component| {
-        matches!(
-            component,
-            std::path::Component::Normal(_) | std::path::Component::CurDir
-        )
-    }) && !relative_path.is_empty()
+    !relative_path.contains('\\')
+        && path.components().all(|component| {
+            matches!(
+                component,
+                std::path::Component::Normal(_) | std::path::Component::CurDir
+            )
+        })
+        && !relative_path.is_empty()
 }
 
 /// Keep the receiver's network report current.

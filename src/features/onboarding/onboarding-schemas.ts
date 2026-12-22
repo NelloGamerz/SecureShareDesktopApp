@@ -22,11 +22,11 @@ export const organizationSchema = z.object({
     .min(3, 'Organization name must be at least 3 characters')
     .max(100, 'Organization name must be at most 100 characters'),
   organizationSize: z.enum(['1-5', '6-20', '21-50', '51-100', '100+'], {
-    errorMap: () => ({ message: 'Select an organization size' }),
+    error: 'Please select organization size',
   }),
   industry: z.enum(
     ['SOFTWARE', 'VIDEO_EDITING', 'MARKETING', 'EDUCATION', 'AGENCY', 'MANUFACTURING', 'OTHER'],
-    { errorMap: () => ({ message: 'Select an industry' }) }
+    { error: 'Please select an industry',}
   ),
   workspaceSlug: z
     .string()
@@ -50,7 +50,7 @@ export type InvitesFormValues = z.infer<typeof invitesSchema>;
 // --- Final: terms agreement ---
 export const termsSchema = z.object({
   agreedToTerms: z.literal(true, {
-    errorMap: () => ({ message: 'You must agree to the Terms and Privacy Policy' }),
+    error: 'You must agree to the terms',
   }),
 });
 
