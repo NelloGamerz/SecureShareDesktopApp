@@ -1128,6 +1128,7 @@ pub async fn write_chunk_at(path: &Path, offset: u64, bytes: Vec<u8>) -> io::Res
 
         let mut file = std::fs::OpenOptions::new()
             .create(true)
+            .truncate(false)
             .write(true)
             .truncate(false)
             .open(&path)?;

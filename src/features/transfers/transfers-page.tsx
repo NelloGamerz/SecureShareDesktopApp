@@ -17,8 +17,7 @@ import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
-import { useTransferRequestStore } from "@/store/transfer-request-store";
-import { useUIStore } from "@/store/ui-store";
+import { useNotificationStore } from "@/store/notification-store";
 import {
   useTransferControls,
   useTransferProgressListener,
@@ -138,21 +137,6 @@ export function TransfersPage() {
 
   const [isNewTransferOpen, setIsNewTransferOpen] = React.useState(false);
 
-  const requests = useTransferRequestStore((state) => state.requests);
-
-  const removeRequest = useTransferRequestStore((state) => state.removeRequest);
-
-  // Auto-accepted transfers go straight to the main list; there is nothing to
-  // accept here.
-  const autoAccept = useUIStore((state) => state.autoAcceptTransfers);
-
-  const uniqueRequests = React.useMemo(() => {
-    return Array.from(
-      new Map(requests.map((request) => [request.id, request])).values(),
-    );
-  }, [requests]);
-
-  // const removeRequest = useTransferRequestStore((state) => state.removeRequest);
   useTransferProgressListener();
 
   const {
@@ -191,31 +175,18 @@ export function TransfersPage() {
   const handleTransferAction = (
     transferId: string,
     action: "ACCEPT" | "REJECT" | "CANCEL" | "RESUME",
-    requestId?: string,
   ) => {
     transferAction.mutate(
+      { transferId, action },
       {
-        transferId,
-        action,
-      },
-      {
-        // Answered requests leave the pending list; the invalidated transfers
-        // query picks up the new state in the main table.
+        // Answering a request clears its unread badge.
         onSuccess: () => {
-          if (requestId) removeRequest(requestId);
+          if (action === "ACCEPT" || action === "REJECT") {
+            useNotificationStore.getState().markTransferRead(transferId);
+          }
         },
       },
     );
-  };
-
-  const handleAcceptAll = () => {
-    uniqueRequests.forEach((request) => {
-      handleTransferAction(
-        request.transfer_id,
-        "ACCEPT",
-        request.transfer_id,
-      );
-    });
   };
 
   // The Rust side resolves the download location and shows the file there.
@@ -241,87 +212,6 @@ export function TransfersPage() {
           </Button>
         }
       />
-
-      {!autoAccept && uniqueRequests.length > 0 && (
-        <Card className="mb-4">
-          <CardContent className="space-y-3 p-4">
-            <div className="flex items-center justify-between">
-              <h3 className="text-sm font-semibold">
-                Incoming transfer requests
-              </h3>
-
-              {uniqueRequests.length > 1 && (
-                <Button
-                  size="sm"
-                  disabled={transferAction.isPending}
-                  onClick={handleAcceptAll}
-                >
-                  <Check className="mr-1 h-4 w-4" />
-                  Accept all
-                </Button>
-              )}
-            </div>
-
-            {uniqueRequests.map((request) => (
-              <div
-                key={request.id}
-                className="flex items-center justify-between rounded-lg border border-primary/40 bg-primary/5 p-3"
-              >
-                <div className="flex items-center gap-3">
-                  <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-primary/10">
-                    <ArrowDownToLine className="h-4 w-4 text-primary" />
-                  </div>
-
-                  <div>
-                    <div className="flex items-center gap-2">
-                      <p className="text-sm font-medium">{request.file_name}</p>
-
-                      <Badge variant="default" className="text-[10px]">
-                        New
-                      </Badge>
-                    </div>
-
-                    <p className="text-xs text-muted-foreground">
-                      {formatFileSize(request.file_size)}
-                    </p>
-                  </div>
-                </div>
-
-                <div className="flex gap-2">
-                  <Button
-                    size="sm"
-                    onClick={() => {
-                      handleTransferAction(
-                        request.transfer_id,
-                        "ACCEPT",
-                        request.transfer_id,
-                      );
-                    }}
-                  >
-                    <Check className="mr-1 h-4 w-4" />
-                    Accept
-                  </Button>
-
-                  <Button
-                    size="sm"
-                    variant="destructive"
-                    onClick={() => {
-                      handleTransferAction(
-                        request.transfer_id,
-                        "REJECT",
-                        request.transfer_id,
-                      );
-                    }}
-                  >
-                    <X className="mr-1 h-4 w-4" />
-                    Reject
-                  </Button>
-                </div>
-              </div>
-            ))}
-          </CardContent>
-        </Card>
-      )}
 
       <Card>
         <CardContent className="p-0">
