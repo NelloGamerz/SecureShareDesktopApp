@@ -2,17 +2,58 @@ name: VilSend Release
 
 on:
   push:
-    tags:
-      - "v*"
+    branches: [main]
 
 permissions:
   contents: write
 
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+
 jobs:
+  # ============================================================
+  # NEXT TAG
+  #
+  # Tags main automatically: bumps the patch of the latest v* tag
+  # (v0.1.0 on the first release) and pushes it.
+  # ============================================================
+  tag:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.next.outputs.tag }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compute and push the next tag
+        id: next
+        shell: bash
+        run: |
+          git fetch --tags --force
+          latest=$(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n 1)
+
+          if [ -z "$latest" ]; then
+            next="v0.1.0"
+          else
+            IFS=. read -r major minor patch <<< "${latest#v}"
+            next="v${major}.${minor}.$((patch + 1))"
+          fi
+
+          echo "Latest tag: ${latest:-<none>}"
+          echo "Next tag: $next"
+          git tag "$next"
+          git push origin "$next"
+          echo "tag=$next" >> "$GITHUB_OUTPUT"
+
   # ============================================================
   # NORMAL RELEASE
   # ============================================================
   release:
+    needs: tag
     strategy:
       fail-fast: false
       matrix:
@@ -144,8 +185,8 @@ jobs:
           VITE_APP_NAME: ${{ secrets.VITE_APP_NAME }}
 
         with:
-          tagName: ${{ github.ref_name }}
-          releaseName: "VilSend ${{ github.ref_name }}"
+          tagName: ${{ needs.tag.outputs.tag }}
+          releaseName: "VilSend ${{ needs.tag.outputs.tag }}"
 
           releaseBody: |
             ## VilSend Release
@@ -166,6 +207,7 @@ jobs:
   # Center, where Microsoft handles Store signing/distribution.
   # ============================================================
   build-windows-store:
+    needs: tag
     runs-on: windows-latest
 
     env:
@@ -274,7 +316,7 @@ jobs:
       - name: Calculate MSIX version
         shell: pwsh
         run: |
-          $tag = "${{ github.ref_name }}"
+          $tag = "${{ needs.tag.outputs.tag }}"
 
           if (-not $tag.StartsWith("v")) {
             Write-Error "Release tag must start with v. Example: v1.2.3"
@@ -670,7 +712,7 @@ jobs:
   # UPLOAD MICROSOFT STORE MSIX TO R2
   # ============================================================
   upload-windows-store-to-r2:
-    needs: build-windows-store
+    needs: [tag, build-windows-store]
 
     runs-on: ubuntu-latest
 
@@ -743,15 +785,15 @@ jobs:
 
           echo ""
           echo "Release tag:"
-          echo "${{ github.ref_name }}"
+          echo "${{ needs.tag.outputs.tag }}"
 
           echo ""
           echo "Uploading to:"
-          echo "s3://${{ secrets.R2_BUCKET }}/store/${{ github.ref_name }}/${MSIX_NAME}"
+          echo "s3://${{ secrets.R2_BUCKET }}/store/${{ needs.tag.outputs.tag }}/${MSIX_NAME}"
 
           aws s3 cp \
             "$MSIX_FILE" \
-            "s3://${{ secrets.R2_BUCKET }}/store/${{ github.ref_name }}/${MSIX_NAME}" \
+            "s3://${{ secrets.R2_BUCKET }}/store/${{ needs.tag.outputs.tag }}/${MSIX_NAME}" \
             --content-type "application/msix" \
             --cache-control "public, max-age=31536000, immutable" \
             --endpoint-url "$R2_ENDPOINT"
@@ -779,7 +821,7 @@ jobs:
           echo "$MSIX_NAME"
           echo ""
           echo "Download URL:"
-          echo "https://update.vilsend.in/store/${{ github.ref_name }}/${MSIX_NAME}"
+          echo "https://update.vilsend.in/store/${{ needs.tag.outputs.tag }}/${MSIX_NAME}"
           echo ""
           echo "============================================================"
           echo ""
@@ -796,7 +838,7 @@ jobs:
   # NORMAL TAURI UPDATER / R2 UPLOAD
   # ============================================================
   upload-updater:
-    needs: release
+    needs: [tag, release]
 
     runs-on: ubuntu-latest
 
@@ -811,7 +853,7 @@ jobs:
         run: |
           mkdir -p release
 
-          gh release download "${{ github.ref_name }}" \
+          gh release download "${{ needs.tag.outputs.tag }}" \
             --dir release
 
       - name: Check downloaded files
@@ -834,7 +876,7 @@ jobs:
 
       - name: Rewrite updater URLs for R2
         env:
-          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_TAG: ${{ needs.tag.outputs.tag }}
 
         run: |
           python3 <<'PY'
@@ -918,10 +960,10 @@ jobs:
       - name: Upload versioned release files to R2
         run: |
           echo "Uploading release files to:"
-          echo "s3://${{ secrets.R2_BUCKET }}/releases/${{ github.ref_name }}/"
+          echo "s3://${{ secrets.R2_BUCKET }}/releases/${{ needs.tag.outputs.tag }}/"
 
           aws s3 cp release/ \
-            "s3://${{ secrets.R2_BUCKET }}/releases/${{ github.ref_name }}/" \
+            "s3://${{ secrets.R2_BUCKET }}/releases/${{ needs.tag.outputs.tag }}/" \
             --recursive \
             --endpoint-url "$R2_ENDPOINT"
 
