@@ -227,7 +227,15 @@ jobs:
       - name: Install nightly toolchain (for public-api)
         run: rustup toolchain install nightly --profile minimal
 
+      - name: Cache cargo-public-api
+        id: cargo-public-api-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-public-api
+          key: ${{ runner.os }}-cargo-public-api-v1
+
       - name: Install cargo-public-api
+        if: steps.cargo-public-api-cache.outputs.cache-hit != 'true'
         run: cargo install cargo-public-api --locked
 
       - name: Check public API of crates/sdk
@@ -326,7 +334,18 @@ jobs:
       - name: Install a pinned nightly for rustdoc JSON
         run: rustup toolchain install nightly-2026-09-19 --profile minimal
 
+      - name: Cache cargo-public-api and cargo-semver-checks
+        id: cargo-tools-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/cargo-public-api
+            ~/.cargo/bin/cargo-semver-checks
+            ~/.cargo/registry
+          key: ${{ runner.os }}-public-api-tools-v1
+
       - name: Install cargo-public-api and cargo-semver-checks
+        if: steps.cargo-tools-cache.outputs.cache-hit != 'true'
         run: |
           cargo install cargo-public-api --locked
           cargo install cargo-semver-checks --locked
