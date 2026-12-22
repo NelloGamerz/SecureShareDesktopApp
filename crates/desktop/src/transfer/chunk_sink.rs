@@ -1108,11 +1108,12 @@ pub(crate) fn is_contained(relative_path: &str) -> bool {
      */
     !relative_path.contains('\\')
         && path.components().all(|component| {
-        matches!(
-            component,
-            std::path::Component::Normal(_) | std::path::Component::CurDir
-        )
-        }) && !relative_path.is_empty()
+            matches!(
+                component,
+                std::path::Component::Normal(_) | std::path::Component::CurDir
+            )
+        })
+        && !relative_path.is_empty()
 }
 
 /// Keep the receiver's network report current.
