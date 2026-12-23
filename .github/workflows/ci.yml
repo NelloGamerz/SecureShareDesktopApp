@@ -174,22 +174,14 @@ jobs:
   # RUST
   # ============================================================
   #
-  # Split over a matrix so the two feature configurations run in parallel.
-  # They share no compiled artifacts (different feature sets get different
-  # fingerprints), so running them sequentially in one job paid the full
-  # dependency compile twice; in parallel the wall-clock is one configuration.
+  # One job, both feature configurations sequentially. A matrix duplicated
+  # every step (both feature passes, formatting, public API, semver) and paid
+  # for two runners; in one job the all-features pass reuses the shared
+  # dependency artifacts and the toolchain installs once.
   rust:
-    name: Rust (${{ matrix.config.name }})
+    name: Rust
     runs-on: ubuntu-latest
     needs: frontend
-    strategy:
-      fail-fast: false
-      matrix:
-        config:
-          - name: default
-            flags: ""
-          - name: all-features
-            flags: "--all-features"
 
     steps:
       - name: Checkout
@@ -237,7 +229,6 @@ jobs:
             ${{ runner.os }}-cargo-
 
       - name: Formatting
-        if: matrix.config.name == 'default'
         run: cargo fmt --all --check
 
       # Linted and tested in both feature configurations, because neither is a
@@ -265,12 +256,10 @@ jobs:
       # the whole log.
       #
       # `protocol-v2` compiled in is what makes it an assertion rather than a
-      # formality: it proves the build still speaks v1 to a v1 receiver. Run in
-      # the `all-features` leg (which includes `protocol-v2`) so it reuses the
-      # test binary the step above already built instead of compiling a third
-      # feature configuration.
+      # formality: it proves the build still speaks v1 to a v1 receiver. Run
+      # after the `--all-features` pass so it reuses the test binary that step
+      # already built instead of compiling a third feature configuration.
       - name: Wire compatibility against the pinned v1 receiver
-        if: matrix.config.name == 'all-features'
         run: cargo test -p vilsend --test compat_v1 --all-features
 
       # The desktop shell is a consumer of `vilsend-sdk`, and of nothing below
@@ -285,13 +274,11 @@ jobs:
       # and for the same reason — a bare `grep` passes exactly when it should
       # fail.
       - name: The desktop crate must not depend on the engine
-        if: matrix.config.name == 'default'
         run: "! cargo tree -p vilsend --prefix none | grep -E '^vilsend-engine( |$)'"
 
       # Guards the guard, as above: `cargo tree -p vilsend` resolving nothing
       # would satisfy the lint for the wrong reason.
       - name: vilsend must still be in the workspace
-        if: matrix.config.name == 'default'
         run: cargo tree -p vilsend --prefix none | grep -q '^vilsend '
 
       # ---> ADD PUBLIC API STEPS HERE <---
