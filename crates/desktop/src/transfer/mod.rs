@@ -27,6 +27,9 @@ pub mod errors;
 /// speak v2.
 #[cfg(feature = "protocol-v2")]
 pub mod frame;
+/// Hex SHA-256 of bytes and files. One implementation for every side of a
+/// transfer.
+pub mod hash;
 pub mod http_client;
 pub mod integrity;
 pub mod manager;
@@ -40,6 +43,7 @@ pub mod progress;
 /// The per-transfer performance report: what the transfer did, written down
 /// once when it ends.
 pub mod report;
+mod report_store;
 /// The end-to-end suite: the real sender against the real receiver, interrupted
 /// every way it can be.
 #[cfg(test)]
@@ -52,6 +56,7 @@ pub mod scheduler;
 /// transfer. `LegacyV1Session` is the frozen v1 wire behind that seam.
 pub mod session;
 pub mod state;
+mod state_persister;
 /// The optional transport manifest on ACCEPT and the sender's choice of path
 /// from it. Absent entirely from an old receiver, in which case the sender is
 /// unchanged.

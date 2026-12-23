@@ -13,6 +13,7 @@
 //! whole-file digest and moves the finished file into place.
 
 use crate::transfer::errors::{Result, TransferError};
+use crate::transfer::hash;
 use sha2::{Digest, Sha256};
 use std::path::Path;
 use tokio::fs;
@@ -79,7 +80,7 @@ pub async fn merge(
 /// rather than the whole file.
 pub async fn publish(assembly: &Path, destination: &Path, expected: Option<&str>) -> Result<()> {
     if let Some(expected) = expected {
-        let actual = digest_file(assembly).await?;
+        let actual = hash::file_hex(assembly).await.map_err(TransferError::Io)?;
 
         if actual != expected {
             return Err(TransferError::IntegrityMismatch {
@@ -133,34 +134,6 @@ async fn copy_into_place(assembly: &Path, destination: &Path) -> Result<()> {
             Err(error)
         }
     }
-}
-
-/// Hex SHA-256 of a whole file, read once on the blocking pool.
-async fn digest_file(path: &Path) -> Result<String> {
-    let path = path.to_path_buf();
-
-    tokio::task::spawn_blocking(move || -> std::io::Result<String> {
-        use std::io::Read as _;
-
-        let mut file = std::fs::File::open(&path)?;
-        let mut hasher = Sha256::new();
-        let mut buffer = vec![0u8; COPY_BUFFER_BYTES];
-
-        loop {
-            let read = file.read(&mut buffer)?;
-
-            if read == 0 {
-                break;
-            }
-
-            hasher.update(&buffer[..read]);
-        }
-
-        Ok(hex::encode(hasher.finalize()))
-    })
-    .await
-    .map_err(|error| TransferError::Invalid(format!("the file digest task failed: {error}")))?
-    .map_err(TransferError::Io)
 }
 
 async fn assemble(
@@ -263,7 +236,7 @@ mod tests {
         let parts = parts(&scratch, &[b"abcd", b"efgh", b"ij"]).await;
         let destination = destination(&scratch);
 
-        let digest = manifest::sha256_hex(b"abcdefghij");
+        let digest = hash::hex(b"abcdefghij");
 
         merge(&parts, &destination, 3, Some(&digest))
             .await
@@ -285,14 +258,9 @@ mod tests {
         let parts = parts(&scratch, &[b"abcd", b"efgh"]).await;
         let destination = destination(&scratch);
 
-        let error = merge(
-            &parts,
-            &destination,
-            2,
-            Some(&manifest::sha256_hex(b"something else")),
-        )
-        .await
-        .expect_err("a file that does not match must not be published");
+        let error = merge(&parts, &destination, 2, Some(&hash::hex(b"something else")))
+            .await
+            .expect_err("a file that does not match must not be published");
 
         assert!(matches!(error, TransferError::IntegrityMismatch { .. }));
 
@@ -345,7 +313,7 @@ mod tests {
         let assembly = assembled(&scratch, &[b"abcd", b"efgh", b"ij"]).await;
         let destination = destination(&scratch);
 
-        let digest = manifest::sha256_hex(b"abcdefghij");
+        let digest = hash::hex(b"abcdefghij");
 
         publish(&assembly, &destination, Some(&digest))
             .await
@@ -367,13 +335,9 @@ mod tests {
         let assembly = assembled(&scratch, &[b"abcd", b"efgh"]).await;
         let destination = destination(&scratch);
 
-        let error = publish(
-            &assembly,
-            &destination,
-            Some(&manifest::sha256_hex(b"something else")),
-        )
-        .await
-        .expect_err("a file that does not match must not be published");
+        let error = publish(&assembly, &destination, Some(&hash::hex(b"something else")))
+            .await
+            .expect_err("a file that does not match must not be published");
 
         assert!(matches!(error, TransferError::IntegrityMismatch { .. }));
         assert!(!destination.exists(), "the destination is left as it was");
@@ -410,14 +374,9 @@ mod tests {
             .expect("removing a part");
 
         assert!(
-            merge(
-                &parts,
-                &destination,
-                2,
-                Some(&manifest::sha256_hex(b"abcdefgh"))
-            )
-            .await
-            .is_err(),
+            merge(&parts, &destination, 2, Some(&hash::hex(b"abcdefgh")))
+                .await
+                .is_err(),
             "a short file must not appear at the destination"
         );
 

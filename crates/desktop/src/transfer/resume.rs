@@ -25,9 +25,9 @@
 //! could agree on while the bytes underneath differ.
 
 use crate::models::chunk::ChunkJob;
+use crate::transfer::hash;
 use crate::transfer::http_client::TransferResumeResponse;
 use crate::transfer::integrity::ExpectedTransfer;
-use crate::transfer::manifest::sha256_hex;
 use crate::transfer::state::ChunkKey;
 use std::collections::{HashMap, HashSet};
 use tokio::{
@@ -263,7 +263,7 @@ pub async fn chunk_digest(job: &ChunkJob) -> std::io::Result<String> {
 
     file.read_exact(&mut bytes).await?;
 
-    Ok(sha256_hex(&bytes))
+    Ok(hash::hex(&bytes))
 }
 
 /// The jobs still to be sent, and what the chunks being skipped are worth.
@@ -469,7 +469,7 @@ mod tests {
                 chunks: vec![crate::transfer::http_client::ChunkResumeState {
                     chunk_index: 99,
                     chunk_length: 4,
-                    chunk_hash: sha256_hex(b"0123"),
+                    chunk_hash: hash::hex(b"0123"),
                 }],
             }],
         };
@@ -498,7 +498,7 @@ mod tests {
                 chunks: vec![crate::transfer::http_client::ChunkResumeState {
                     chunk_index: 0,
                     chunk_length: 4,
-                    chunk_hash: sha256_hex(b"0123"),
+                    chunk_hash: hash::hex(b"0123"),
                 }],
             }],
         };
@@ -540,7 +540,7 @@ mod tests {
         let mut report = full_report(&jobs).await;
 
         // Right length, wrong bytes: the case the other three checks cannot see.
-        report.files[0].chunks[0].chunk_hash = sha256_hex(b"XXXX");
+        report.files[0].chunks[0].chunk_hash = hash::hex(b"XXXX");
 
         let confirmation = confirmed_chunks(Some(&report), "t-1", &jobs).await;
 
@@ -608,7 +608,7 @@ mod tests {
             .push(crate::transfer::http_client::ChunkResumeState {
                 chunk_index: 77,
                 chunk_length: 4,
-                chunk_hash: sha256_hex(b"made up"),
+                chunk_hash: hash::hex(b"made up"),
             });
 
         let confirmation = confirmed_chunks(Some(&report), "t-1", &jobs).await;
@@ -635,15 +635,15 @@ mod tests {
 
         assert_eq!(
             chunk_digest(&jobs[0]).await.expect("digest"),
-            sha256_hex(b"0123")
+            hash::hex(b"0123")
         );
         assert_eq!(
             chunk_digest(&jobs[1]).await.expect("digest"),
-            sha256_hex(b"4567")
+            hash::hex(b"4567")
         );
         assert_eq!(
             chunk_digest(&jobs[2]).await.expect("digest"),
-            sha256_hex(b"89")
+            hash::hex(b"89")
         );
     }
 
@@ -749,7 +749,7 @@ mod tests {
         let (jobs, expected) = expected_for(&scratch, "a.bin", b"0123456789", 4).await;
 
         let mut report = report_from_plan(&expected, &[0]);
-        report.files[0].chunks[0].chunk_hash = sha256_hex(b"some other bytes");
+        report.files[0].chunks[0].chunk_hash = hash::hex(b"some other bytes");
 
         std::fs::remove_file(&jobs[0].path).expect("removing the source");
 

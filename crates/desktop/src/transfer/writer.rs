@@ -16,8 +16,8 @@ use vilsend_core::{DomainEvent, EventSink};
 
 use axum::{
     body::Bytes,
-    extract::{DefaultBodyLimit, State},
-    http::{HeaderMap, HeaderName, HeaderValue, StatusCode},
+    extract::{DefaultBodyLimit, FromRequestParts, State},
+    http::{request::Parts, HeaderMap, HeaderName, HeaderValue, StatusCode},
     Json,
 };
 use tauri::Manager as _;
@@ -28,7 +28,6 @@ use crate::transfer::auth::PublicKeyStore as _;
 use crate::services::keyring_service::KeyringService;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
@@ -868,13 +867,73 @@ pub fn router(state: ReceiverState) -> axum::Router {
         .with_state(state)
 }
 
-fn header(headers: &HeaderMap, name: &str) -> Result<String, (StatusCode, String)> {
+fn header(headers: &HeaderMap, name: &str) -> TransferResult<String> {
     headers
         .get(name)
         .and_then(|v| v.to_str().ok())
         .filter(|v| !v.is_empty())
         .map(str::to_owned)
-        .ok_or((StatusCode::BAD_REQUEST, format!("missing {name}")))
+        .ok_or_else(|| TransferError::Invalid(format!("missing {name}")))
+}
+
+/// A receiver request that passed the bearer check.
+///
+/// The one place the receiver's `Authorization` rule lives: handlers take this
+/// extractor instead of reading the header themselves, so the v2 endpoints
+/// inherit the same rule and changing what counts as authorised is one edit.
+/// `Transfer-Id` is parsed alongside it for the endpoints that address one
+/// transfer.
+pub struct AuthorizedTransfer {
+    /// The bearer token presented on `Authorization`, when it carried one.
+    pub token: Option<String>,
+    transfer_id: Option<String>,
+}
+
+impl AuthorizedTransfer {
+    /// The transfer this request is for; `400` when `Transfer-Id` is absent.
+    pub fn transfer_id(&self) -> TransferResult<String> {
+        self.transfer_id.clone().ok_or_else(|| {
+            tracing::warn!("missing Transfer-Id");
+            TransferError::Invalid("missing Transfer-Id".into())
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl<S: Send + Sync> FromRequestParts<S> for AuthorizedTransfer {
+    type Rejection = TransferError;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        let Some(authorization) = parts.headers.get("Authorization") else {
+            tracing::warn!("request without authorization");
+            return Err(TransferError::Unauthorized("missing authorization".into()));
+        };
+
+        /*
+         * shortcut: presence-only. The control plane sends no transfer token on
+         * START_TRANSFER, so the sender's header is `Bearer ` with an empty
+         * token; requiring a matching token here would reject every current
+         * transfer. Tighten here once the backend issues one to both sides.
+         */
+        let token = authorization
+            .to_str()
+            .ok()
+            .and_then(auth::presented_bearer)
+            .map(str::to_owned);
+
+        let authorized = Self {
+            token,
+            transfer_id: header(&parts.headers, "Transfer-Id").ok(),
+        };
+
+        tracing::debug!(
+            transfer_id = ?authorized.transfer_id,
+            has_bearer = authorized.token.is_some(),
+            "request authorized"
+        );
+
+        Ok(authorized)
+    }
 }
 
 fn resolve_download_root(app: &tauri::AppHandle) -> Result<PathBuf, String> {
@@ -959,32 +1018,16 @@ async fn absorb_expected(
 
 pub async fn start_transfer(
     State(state): State<ReceiverState>,
+    _auth: AuthorizedTransfer,
     headers: HeaderMap,
     Json(request): Json<StartTransferRequest>,
-) -> Result<StatusCode, (StatusCode, String)> {
+) -> TransferResult<StatusCode> {
     let initialization_started = std::time::Instant::now();
 
     tracing::info!(
         transfer_id = %request.transfer_id,
         sender_public_key_len = request.sender_ephemeral_public_key.len(),
         "received start transfer request"
-    );
-
-    /*
-     * Validate Authorization header
-     */
-    if headers.get("Authorization").is_none() {
-        tracing::warn!(
-            transfer_id = %request.transfer_id,
-            "missing Authorization header"
-        );
-
-        return Err((StatusCode::UNAUTHORIZED, "missing authorization".into()));
-    }
-
-    tracing::debug!(
-        transfer_id = %request.transfer_id,
-        "authorization header present"
     );
 
     /*
@@ -1049,10 +1092,7 @@ pub async fn start_transfer(
                         "sender device authentication FAILED"
                     );
 
-                    return Err((
-                        StatusCode::UNAUTHORIZED,
-                        TransferError::SenderAuthenticationFailed(error).to_string(),
-                    ));
+                    return Err(TransferError::SenderAuthenticationFailed(error));
                 }
             }
         }
@@ -1078,7 +1118,7 @@ pub async fn start_transfer(
                 "failed to decode sender public key"
             );
 
-            (StatusCode::BAD_REQUEST, e)
+            TransferError::Invalid(e)
         })?;
 
     tracing::debug!(
@@ -1105,10 +1145,10 @@ pub async fn start_transfer(
                 "recorded the sender's digests on a live transfer"
             );
 
-            return Err((
-                StatusCode::CONFLICT,
-                format!("transfer {} is already active", request.transfer_id),
-            ));
+            return Err(TransferError::Conflict(format!(
+                "transfer {} is already active",
+                request.transfer_id
+            )));
         }
 
         tracing::warn!(
@@ -1145,10 +1185,10 @@ pub async fn start_transfer(
             progress: progress::make_download(&duplicate),
         });
 
-        return Err((
-            StatusCode::CONFLICT,
-            format!("transfer {} is already active", request.transfer_id),
-        ));
+        return Err(TransferError::Conflict(format!(
+            "transfer {} is already active",
+            request.transfer_id
+        )));
     }
 
     let destination_root = state.host.downloads_root().map_err(|e| {
@@ -1158,7 +1198,7 @@ pub async fn start_transfer(
             "failed to resolve receiver download root"
         );
 
-        (StatusCode::INTERNAL_SERVER_ERROR, e)
+        TransferError::Internal(e)
     })?;
 
     let available_space = state.host.available_space(&destination_root).map_err(|e| {
@@ -1168,7 +1208,7 @@ pub async fn start_transfer(
             "failed to determine receiver storage availability"
         );
 
-        (StatusCode::INTERNAL_SERVER_ERROR, e)
+        TransferError::Internal(e)
     })?;
 
     if available_space < request.file_size {
@@ -1208,13 +1248,10 @@ pub async fn start_transfer(
             progress: progress::make_download(&insufficient),
         });
 
-        return Err((
-            StatusCode::INSUFFICIENT_STORAGE,
-            format!(
-                "insufficient storage for receiver: requires {} bytes, has {} bytes available",
-                request.file_size, available_space
-            ),
-        ));
+        return Err(TransferError::InsufficientStorage(format!(
+            "insufficient storage for receiver: requires {} bytes, has {} bytes available",
+            request.file_size, available_space
+        )));
     }
 
     /*
@@ -1227,7 +1264,7 @@ pub async fn start_transfer(
             "failed to load receiver private key"
         );
 
-        (StatusCode::INTERNAL_SERVER_ERROR, e)
+        TransferError::Internal(e)
     })?;
 
     tracing::debug!(
@@ -1243,7 +1280,7 @@ pub async fn start_transfer(
             "failed to decode receiver private key"
         );
 
-        (StatusCode::INTERNAL_SERVER_ERROR, e)
+        TransferError::Internal(e)
     })?;
 
     tracing::debug!(
@@ -1271,7 +1308,7 @@ pub async fn start_transfer(
             "failed to derive transfer key"
         );
 
-        (StatusCode::INTERNAL_SERVER_ERROR, e)
+        TransferError::Internal(e)
     })?;
 
     tracing::debug!(
@@ -1493,15 +1530,13 @@ async fn expected_chunk_length(
 
 pub async fn receive(
     State(state): State<ReceiverState>,
+    auth: AuthorizedTransfer,
     headers: HeaderMap,
     body: Bytes,
-) -> Result<(StatusCode, HeaderMap), (StatusCode, String)> {
+) -> TransferResult<(StatusCode, HeaderMap)> {
     tracing::debug!(body_size = body.len(), "chunk upload request received");
 
-    let transfer = header(&headers, "Transfer-Id").map_err(|e| {
-        tracing::warn!(error=?e, "missing Transfer-Id");
-        e
-    })?;
+    let transfer = auth.transfer_id()?;
 
     // Counted from here to the end of the response, which is what the sender's
     // `recv_inflight_map_len` reports. Dropped on every return path.
@@ -1544,7 +1579,7 @@ pub async fn receive(
                 "invalid Chunk-Index"
             );
 
-            (StatusCode::BAD_REQUEST, format!("invalid Chunk-Index: {e}"))
+            TransferError::Invalid(format!("invalid Chunk-Index: {e}"))
         })?;
 
     let total = header(&headers, "Total-Chunks")
@@ -1564,10 +1599,7 @@ pub async fn receive(
                 "invalid Total-Chunks"
             );
 
-            (
-                StatusCode::BAD_REQUEST,
-                format!("invalid Total-Chunks: {e}"),
-            )
+            TransferError::Invalid(format!("invalid Total-Chunks: {e}"))
         })?;
 
     tracing::debug!(
@@ -1581,26 +1613,13 @@ pub async fn receive(
     );
 
     if total == 0 {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "total chunks cannot be zero".into(),
-        ));
+        return Err(TransferError::Invalid("total chunks cannot be zero".into()));
     }
 
     if index >= total {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            format!("chunk index {index} exceeds total chunks {total}"),
-        ));
-    }
-
-    if headers.get("Authorization").is_none() {
-        tracing::warn!(
-            transfer_id=%transfer,
-            "missing authorization header"
-        );
-
-        return Err((StatusCode::UNAUTHORIZED, "missing authorization".into()));
+        return Err(TransferError::Invalid(format!(
+            "chunk index {index} exceeds total chunks {total}"
+        )));
     }
 
     /*
@@ -1617,7 +1636,7 @@ pub async fn receive(
             "unsafe path rejected"
         );
 
-        return Err((StatusCode::BAD_REQUEST, "unsafe relative path".into()));
+        return Err(TransferError::Invalid("unsafe relative path".into()));
     }
 
     let transfer_key = {
@@ -1639,7 +1658,9 @@ pub async fn receive(
                     "transfer key missing"
                 );
 
-                return Err((StatusCode::UNAUTHORIZED, "unknown transfer session".into()));
+                return Err(TransferError::Unauthorized(
+                    "unknown transfer session".into(),
+                ));
             }
         }
     };
@@ -1651,8 +1672,7 @@ pub async fn receive(
             Some(download) => download,
 
             None => {
-                return Err((
-                    StatusCode::NOT_FOUND,
+                return Err(TransferError::NotFound(
                     "download state not found".to_string(),
                 ));
             }
@@ -1675,13 +1695,10 @@ pub async fn receive(
      * chunk of every transfer used to take that lock to read one boolean.
      */
     if download.refused.load(Ordering::Relaxed) {
-        return Err((
-            StatusCode::CONFLICT,
-            format!(
-                "{transfer} cannot be assembled as it stands; open a session to \
-                 resume it and send the chunks that are missing"
-            ),
-        ));
+        return Err(TransferError::Conflict(format!(
+            "{transfer} cannot be assembled as it stands; open a session to \
+             resume it and send the chunks that are missing"
+        )));
     }
 
     /*
@@ -1706,10 +1723,8 @@ pub async fn receive(
         return Ok((StatusCode::OK, HeaderMap::new()));
     }
 
-    let hash = Sha256::digest(transfer_key);
-
     tracing::debug!(
-        transfer_key_hash=%hex::encode(hash),
+        transfer_key_hash=%crate::transfer::hash::hex(&transfer_key),
         "sender transfer key fingerprint"
     );
 
@@ -1732,7 +1747,7 @@ pub async fn receive(
             "nonce base64 decode failed"
         );
 
-        (StatusCode::BAD_REQUEST, "invalid nonce encoding".into())
+        TransferError::Invalid("invalid nonce encoding".into())
     })?;
 
     if nonce.len() != 12 {
@@ -1743,7 +1758,7 @@ pub async fn receive(
             "invalid nonce length"
         );
 
-        return Err((StatusCode::BAD_REQUEST, "nonce must be 12 bytes".into()));
+        return Err(TransferError::Invalid("nonce must be 12 bytes".into()));
     }
 
     tracing::debug!(
@@ -1779,10 +1794,7 @@ pub async fn receive(
                 "chunk decryption failed"
             );
 
-            return Err((
-                StatusCode::BAD_REQUEST,
-                format!("chunk decrypt failed: {e}"),
-            ));
+            return Err(TransferError::Invalid(format!("chunk decrypt failed: {e}")));
         }
 
         Err(error) => {
@@ -1793,10 +1805,9 @@ pub async fn receive(
                 "the chunk decryption task failed"
             );
 
-            return Err((
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("the decryption task failed: {error}"),
-            ));
+            return Err(TransferError::Internal(format!(
+                "the decryption task failed: {error}"
+            )));
         }
     };
 
@@ -1839,10 +1850,9 @@ pub async fn receive(
                         "chunk declared zstd but did not decompress"
                     );
 
-                    return Err((
-                        StatusCode::BAD_REQUEST,
-                        format!("chunk decompression failed: {error}"),
-                    ));
+                    return Err(TransferError::Invalid(format!(
+                        "chunk decompression failed: {error}"
+                    )));
                 }
             }
         }
@@ -1855,7 +1865,7 @@ pub async fn receive(
                 "chunk declared an encoding this receiver does not know"
             );
 
-            return Err((StatusCode::BAD_REQUEST, message));
+            return Err(TransferError::Invalid(message));
         }
     };
 
@@ -1889,7 +1899,7 @@ pub async fn receive(
         )) => (timings, file_complete),
 
         Err(chunk_sink::SinkError::Cancelled(_)) => {
-            return Err((StatusCode::CONFLICT, "transfer cancelled".into()));
+            return Err(TransferError::Conflict("transfer cancelled".into()));
         }
 
         Err(error) => {
@@ -1903,7 +1913,7 @@ pub async fn receive(
             )
             .await;
 
-            return Err((StatusCode::INTERNAL_SERVER_ERROR, error.to_string()));
+            return Err(TransferError::Internal(error.to_string()));
         }
     };
 
@@ -1962,7 +1972,7 @@ pub async fn receive(
                 }
 
                 chunk_sink::Refusal::IntegrityMismatch => {
-                    return Err((StatusCode::UNPROCESSABLE_ENTITY, message));
+                    return Err(TransferError::Unprocessable(message));
                 }
             }
         }
@@ -1984,7 +1994,7 @@ pub async fn receive(
             )
             .await;
 
-            return Err((StatusCode::INTERNAL_SERVER_ERROR, error.to_string()));
+            return Err(TransferError::Internal(error.to_string()));
         }
     }
 
@@ -2143,19 +2153,15 @@ async fn chunk_telemetry_headers(
 
 pub async fn get_public_key(
     State(state): State<ReceiverState>,
-    headers: HeaderMap,
-) -> Result<(HeaderMap, Json<PublicKeyResponse>), (StatusCode, String)> {
-    if headers.get("Authorization").is_none() {
-        return Err((StatusCode::UNAUTHORIZED, "missing authorization".into()));
-    }
-
+    _auth: AuthorizedTransfer,
+) -> TransferResult<(HeaderMap, Json<PublicKeyResponse>)> {
     let public_key = state.host.device_public_key().map_err(|e| {
         tracing::error!(
             error = %e,
             "failed to load device public key"
         );
 
-        (StatusCode::INTERNAL_SERVER_ERROR, e)
+        TransferError::Internal(e)
     })?;
 
     tracing::info!("device public key requested");
@@ -2321,7 +2327,7 @@ async fn resume_state(
     transfer_id: &str,
     is_live: bool,
     transfer_dir: &Path,
-) -> Result<TransferResumeResponse, (StatusCode, String)> {
+) -> TransferResult<TransferResumeResponse> {
     let manifest_exists = fs::metadata(manifest::manifest_path(transfer_dir))
         .await
         .is_ok()
@@ -2330,10 +2336,9 @@ async fn resume_state(
             .is_ok();
 
     if !is_live && !manifest_exists {
-        return Err((
-            StatusCode::NOT_FOUND,
-            format!("unknown transfer {transfer_id}"),
-        ));
+        return Err(TransferError::NotFound(format!(
+            "unknown transfer {transfer_id}"
+        )));
     }
 
     /*
@@ -2395,15 +2400,9 @@ pub struct SentChunk {
 /// sender trusting its own record.
 pub async fn resume_with_manifest(
     State(state): State<ReceiverState>,
-    headers: HeaderMap,
+    _auth: AuthorizedTransfer,
     Json(request): Json<ResumeManifestRequest>,
-) -> Result<Json<TransferResumeResponse>, (StatusCode, String)> {
-    if headers.get("Authorization").is_none() {
-        tracing::warn!("resume manifest posted without authorization");
-
-        return Err((StatusCode::UNAUTHORIZED, "missing authorization".into()));
-    }
-
+) -> TransferResult<Json<TransferResumeResponse>> {
     let transfer = request.transfer_id;
     let is_live = state.downloads.read().await.contains_key(&transfer);
 
@@ -2453,15 +2452,9 @@ pub async fn resume_with_manifest(
 /// disk, and contains no chunk data.
 pub async fn transfer_status(
     State(state): State<ReceiverState>,
-    headers: HeaderMap,
-) -> Result<Json<TransferResumeResponse>, (StatusCode, String)> {
-    if headers.get("Authorization").is_none() {
-        tracing::warn!("transfer status requested without authorization");
-
-        return Err((StatusCode::UNAUTHORIZED, "missing authorization".into()));
-    }
-
-    let transfer = header(&headers, "Transfer-Id")?;
+    auth: AuthorizedTransfer,
+) -> TransferResult<Json<TransferResumeResponse>> {
+    let transfer = auth.transfer_id()?;
 
     let is_live = state.downloads.read().await.contains_key(&transfer);
 
@@ -2474,9 +2467,9 @@ pub async fn transfer_status(
             "reported transfer resume state"
         ),
 
-        Err((status, _)) => tracing::warn!(
+        Err(error) => tracing::warn!(
             transfer_id = %transfer,
-            %status,
+            %error,
             "transfer resume state not available"
         ),
     }
@@ -2500,15 +2493,9 @@ pub async fn transfer_status(
 /// [`crate::transfer::http_client::HttpClient::cancel_transfer`].
 pub async fn cancel_transfer(
     State(state): State<ReceiverState>,
-    headers: HeaderMap,
-) -> Result<StatusCode, (StatusCode, String)> {
-    if headers.get("Authorization").is_none() {
-        tracing::warn!("transfer cancellation requested without authorization");
-
-        return Err((StatusCode::UNAUTHORIZED, "missing authorization".into()));
-    }
-
-    let transfer = header(&headers, "Transfer-Id")?;
+    auth: AuthorizedTransfer,
+) -> TransferResult<StatusCode> {
+    let transfer = auth.transfer_id()?;
 
     match state
         .cancel_download(&transfer, "cancelled by the sender")
@@ -2516,10 +2503,9 @@ pub async fn cancel_transfer(
     {
         Ok(true) => Ok(StatusCode::OK),
 
-        Ok(false) => Err((
-            StatusCode::NOT_FOUND,
-            format!("no transfer {transfer} to cancel"),
-        )),
+        Ok(false) => Err(TransferError::NotFound(format!(
+            "no transfer {transfer} to cancel"
+        ))),
 
         // Logged and reported, never fatal: a directory that cannot be removed
         // is left to the sweep rather than taking the receiver down.
@@ -2530,10 +2516,9 @@ pub async fn cancel_transfer(
                 "could not remove a cancelled transfer's data"
             );
 
-            Err((
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("cancel cleanup failed: {error}"),
-            ))
+            Err(TransferError::Internal(format!(
+                "cancel cleanup failed: {error}"
+            )))
         }
     }
 }
@@ -2646,742 +2631,5 @@ pub async fn run_cleanup(state: ReceiverState, ttl: Duration, interval: Duration
 /// is — can be exercised directly. The handler above it only reads the request
 /// headers and the live-session map.
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::transfer::{
-        integrity::ExpectedTransfer,
-        manifest::test_support::{expected_file, TempDir},
-    };
-
-    /// An absent encoding header is the frozen v1 body, and must keep being
-    /// read as identity rather than assumed to be compressed.
-    #[test]
-    fn a_chunk_without_an_encoding_header_is_identity() {
-        assert_eq!(
-            chunk_encoding(&HeaderMap::new()).expect("no header is identity"),
-            ChunkEncoding::Identity
-        );
-    }
-
-    #[test]
-    fn a_known_chunk_encoding_is_read_off_the_header() {
-        let mut headers = HeaderMap::new();
-
-        headers.insert(
-            compression::CHUNK_ENCODING_HEADER,
-            axum::http::HeaderValue::from_static("zstd"),
-        );
-
-        assert_eq!(
-            chunk_encoding(&headers).expect("zstd is supported"),
-            ChunkEncoding::Zstd
-        );
-    }
-
-    /// An encoding this build cannot decode must be refused, not written as if
-    /// it were plaintext.
-    #[test]
-    fn an_unknown_chunk_encoding_is_refused() {
-        let mut headers = HeaderMap::new();
-
-        headers.insert(
-            compression::CHUNK_ENCODING_HEADER,
-            axum::http::HeaderValue::from_static("gzip"),
-        );
-
-        let error = chunk_encoding(&headers).expect_err("gzip is not a chunk encoding here");
-
-        assert!(error.contains("gzip"), "got: {error}");
-    }
-
-    /// Write a manifest and matching `.part` files, as a receiver that had
-    /// received `chunks` would have left them.
-    async fn receive(transfer_dir: &Path, file_id: &str, chunks: &[(u64, &[u8])]) {
-        let parts = transfer_dir.join(file_id);
-
-        fs::create_dir_all(&parts).await.expect("mkdir");
-
-        let mut record = manifest::load_or_default(transfer_dir, "t-manifest").await;
-
-        for (index, bytes) in chunks {
-            manifest::write_part(&manifest::part_path(&parts, *index), bytes)
-                .await
-                .expect("writing the part");
-
-            record.record(manifest::ChunkEntry {
-                file_id: file_id.to_string(),
-                chunk_index: *index,
-                chunk_length: bytes.len() as u64,
-                chunk_hash: manifest::sha256_hex(bytes),
-                offset: None,
-                written_nanos: None,
-            });
-        }
-
-        manifest::store(transfer_dir, &record)
-            .await
-            .expect("storing");
-    }
-
-    /*
-     * ----------------------------------------------------------------------
-     * What a recovered manifest is worth as progress
-     * ----------------------------------------------------------------------
-     */
-
-    #[tokio::test]
-    async fn a_recovered_transfer_counts_the_chunks_it_already_has() {
-        let scratch = TempDir::new();
-        let dir = scratch.transfer_dir();
-
-        receive(&dir, "f-1", &[(0, b"abcd"), (1, b"efgh")]).await;
-
-        let record = manifest::load_or_default(&dir, "t-manifest").await;
-
-        assert_eq!(
-            recovered_progress(&record, &dir).await,
-            (8, 2),
-            "a session that resumes opens with the bytes it already holds, not at zero"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_manifest_entry_the_bytes_no_longer_back_is_not_progress() {
-        let scratch = TempDir::new();
-        let dir = scratch.transfer_dir();
-
-        receive(&dir, "f-1", &[(0, b"abcd"), (1, b"efgh")]).await;
-
-        let record = manifest::load_or_default(&dir, "t-manifest").await;
-
-        // The file the entry describes is gone — a restart into a directory
-        // that was cleaned under it, say.
-        fs::remove_file(manifest::part_path(&dir.join("f-1"), 0))
-            .await
-            .expect("removing the part");
-
-        assert_eq!(
-            recovered_progress(&record, &dir).await,
-            (4, 1),
-            "an entry with no bytes behind it contributes nothing"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_manifest_entry_whose_bytes_changed_is_not_progress() {
-        let scratch = TempDir::new();
-        let dir = scratch.transfer_dir();
-
-        // Two chunks, so that dropping the bad one still leaves the good one to
-        // account for.
-        receive(&dir, "f-1", &[(0, b"abcd"), (1, b"efgh")]).await;
-
-        let record = manifest::load_or_default(&dir, "t-manifest").await;
-
-        // Same length, different bytes: only the digest can tell the two apart.
-        manifest::write_part(&manifest::part_path(&dir.join("f-1"), 0), b"wxyz")
-            .await
-            .expect("rewriting the part");
-
-        assert_eq!(
-            recovered_progress(&record, &dir).await,
-            (4, 1),
-            "the chunk whose bytes changed is not progress; the other one still is"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_transfer_with_nothing_recovered_opens_at_zero() {
-        let scratch = TempDir::new();
-        let dir = scratch.transfer_dir();
-
-        let record = manifest::load_or_default(&dir, "t-manifest").await;
-
-        assert_eq!(recovered_progress(&record, &dir).await, (0, 0));
-    }
-
-    /*
-     * ----------------------------------------------------------------------
-     * The file that is published is the file the sender described
-     * ----------------------------------------------------------------------
-     */
-
-    /// A three-chunk file written as parts, with a manifest recording what
-    /// arrived and the sender's description of what it should have been.
-    async fn received(scratch: &TempDir, file_id: &str) -> (manifest::Manifest, PathBuf) {
-        let chunks: Vec<(u64, &'static [u8])> = vec![(0, b"abcd"), (1, b"efgh"), (2, b"ij")];
-
-        let transfer_dir = scratch.transfer_dir();
-        let parts = transfer_dir.join(file_id);
-
-        fs::create_dir_all(&parts).await.expect("mkdir");
-
-        let mut record = manifest::Manifest::new("t-manifest");
-
-        for (index, bytes) in &chunks {
-            manifest::write_part(&manifest::part_path(&parts, *index), bytes)
-                .await
-                .expect("writing a part");
-
-            record.record(manifest::ChunkEntry {
-                file_id: file_id.to_string(),
-                chunk_index: *index,
-                chunk_length: bytes.len() as u64,
-                chunk_hash: manifest::sha256_hex(bytes),
-                offset: None,
-                written_nanos: None,
-            });
-        }
-
-        record.expected = Some(ExpectedTransfer {
-            transfer_id: "t-manifest".into(),
-            files: vec![expected_file(file_id, &chunks)],
-        });
-
-        (record, transfer_dir)
-    }
-
-    /// Rewrite one chunk on disk and record it, so the receiver's own per-chunk
-    /// check has nothing to object to and only the sender's digests can tell.
-    async fn silently_replace(record: &mut manifest::Manifest, parts: &Path, index: u64) {
-        let bytes: &[u8] = b"WXYZ";
-
-        manifest::write_part(&manifest::part_path(parts, index), bytes)
-            .await
-            .expect("rewriting the part");
-
-        record.record(manifest::ChunkEntry {
-            file_id: "f-1".into(),
-            chunk_index: index,
-            chunk_length: bytes.len() as u64,
-            chunk_hash: manifest::sha256_hex(bytes),
-            offset: None,
-            written_nanos: None,
-        });
-    }
-
-    #[tokio::test]
-    async fn an_assembled_file_that_matches_the_sender_is_published() {
-        let scratch = TempDir::new();
-        let (mut record, transfer_dir) = received(&scratch, "f-1").await;
-        let destination = scratch.path().join("out").join("a.bin");
-
-        let outcome = assemble_and_publish(&mut record, &transfer_dir, "f-1", 3, &destination)
-            .await
-            .expect("assembling");
-
-        assert_eq!(outcome, Assembly::Published);
-        assert_eq!(
-            fs::read(&destination).await.expect("reading the result"),
-            b"abcdefghij"
-        );
-        assert_eq!(record.chunks.len(), 3, "nothing had to be dropped");
-    }
-
-    #[tokio::test]
-    async fn a_chunk_that_changed_after_it_was_recorded_fails_the_final_check() {
-        let scratch = TempDir::new();
-        let (mut record, transfer_dir) = received(&scratch, "f-1").await;
-        let destination = scratch.path().join("out").join("a.bin");
-
-        silently_replace(&mut record, &transfer_dir.join("f-1"), 1).await;
-
-        let outcome = assemble_and_publish(&mut record, &transfer_dir, "f-1", 3, &destination)
-            .await
-            .expect("assembling");
-
-        assert_eq!(
-            outcome,
-            Assembly::Rejected { chunks: vec![1] },
-            "the sender's digests are the only thing that can name this chunk"
-        );
-
-        assert!(
-            !destination.exists(),
-            "a file that failed its check must not be left where it looks delivered"
-        );
-
-        assert_eq!(record.chunks.len(), 2, "the chunk behind it is dropped");
-
-        let persisted = manifest::load(&transfer_dir)
-            .await
-            .expect("reading")
-            .expect("the manifest is there");
-
-        assert_eq!(
-            persisted.chunks.len(),
-            2,
-            "and the verdict is written down, so a resume asks for it again"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_retransmitted_chunk_can_complete_the_file() {
-        let scratch = TempDir::new();
-        let (mut record, transfer_dir) = received(&scratch, "f-1").await;
-        let destination = scratch.path().join("out").join("a.bin");
-        let parts = transfer_dir.join("f-1");
-
-        silently_replace(&mut record, &parts, 1).await;
-
-        assert!(
-            matches!(
-                assemble_and_publish(&mut record, &transfer_dir, "f-1", 3, &destination)
-                    .await
-                    .expect("assembling"),
-                Assembly::Rejected { .. }
-            ),
-            "the first attempt has to fail"
-        );
-
-        // The sender sends that one chunk again, and this time it is the right
-        // one: the chunk the discard removed is exactly the chunk re-written.
-        manifest::write_part(&manifest::part_path(&parts, 1), b"efgh")
-            .await
-            .expect("writing the part again");
-
-        record.record(manifest::ChunkEntry {
-            file_id: "f-1".into(),
-            chunk_index: 1,
-            chunk_length: 4,
-            chunk_hash: manifest::sha256_hex(b"efgh"),
-            offset: None,
-            written_nanos: None,
-        });
-
-        let outcome = assemble_and_publish(&mut record, &transfer_dir, "f-1", 3, &destination)
-            .await
-            .expect("assembling");
-
-        assert_eq!(outcome, Assembly::Published);
-        assert_eq!(
-            fs::read(&destination).await.expect("reading the result"),
-            b"abcdefghij"
-        );
-    }
-
-    #[tokio::test]
-    async fn the_senders_digests_still_apply_after_a_restart() {
-        let scratch = TempDir::new();
-        let (record, transfer_dir) = received(&scratch, "f-1").await;
-        let destination = scratch.path().join("out").join("a.bin");
-
-        // What a restart leaves behind: the manifest on disk, nothing in memory.
-        manifest::store(&transfer_dir, &record)
-            .await
-            .expect("storing");
-
-        let mut reloaded = manifest::load(&transfer_dir)
-            .await
-            .expect("reading")
-            .expect("the manifest is there");
-
-        silently_replace(&mut reloaded, &transfer_dir.join("f-1"), 2).await;
-
-        let outcome = assemble_and_publish(&mut reloaded, &transfer_dir, "f-1", 3, &destination)
-            .await
-            .expect("assembling");
-
-        assert_eq!(
-            outcome,
-            Assembly::Rejected { chunks: vec![2] },
-            "the digests came back with the manifest, so the check still holds"
-        );
-        assert!(!destination.exists());
-    }
-
-    /*
-     * ----------------------------------------------------------------------
-     * A cancellation outlives the process that made it
-     * ----------------------------------------------------------------------
-     */
-
-    #[tokio::test]
-    async fn a_cancelled_transfer_is_not_resurrected_by_a_restart() {
-        let scratch = TempDir::new();
-        let dir = scratch.transfer_dir();
-
-        receive(&dir, "f-1", &[(0, b"abcd"), (1, b"efgh")]).await;
-
-        // A receiver that had forgotten everything would still know this one
-        // from the manifest on disk — which is exactly what has to go.
-        assert!(
-            resume_state("t-manifest", false, &dir).await.is_ok(),
-            "the transfer is known before it is cancelled"
-        );
-
-        cleanup::remove_transfer(scratch.path(), "t-manifest")
-            .await
-            .expect("cancelling");
-
-        assert!(!dir.exists(), "the manifest and the parts go together");
-
-        let (status, _) = resume_state("t-manifest", false, &dir)
-            .await
-            .expect_err("a cancelled transfer is not one to resume");
-
-        assert_eq!(
-            status,
-            StatusCode::NOT_FOUND,
-            "nothing in memory and nothing on disk is nothing to resume from"
-        );
-    }
-
-    #[tokio::test]
-    async fn sweeping_forgets_what_it_removes() {
-        let scratch = TempDir::new();
-        let dir = scratch.transfer_dir();
-
-        receive(&dir, "f-1", &[(0, b"abcd")]).await;
-
-        let manifests = tokio::sync::Mutex::new(HashMap::from([(
-            "t-manifest".to_string(),
-            Arc::new(tokio::sync::Mutex::new(
-                manifest::load_or_default(&dir, "t-manifest").await,
-            )),
-        )]));
-        let keys = tokio::sync::RwLock::new(HashMap::from([("t-manifest".to_string(), [7u8; 32])]));
-
-        let ttl = Duration::from_secs(60);
-
-        let removed = sweep_abandoned(
-            scratch.path(),
-            &HashSet::new(),
-            ttl,
-            SystemTime::now() + ttl + Duration::from_secs(1),
-            &manifests,
-            &keys,
-        )
-        .await;
-
-        assert_eq!(removed, vec!["t-manifest"]);
-        assert!(!dir.exists());
-
-        assert!(
-            manifests.lock().await.is_empty(),
-            "a cached manifest would have the receiver claiming chunks it no longer holds"
-        );
-        assert!(
-            keys.read().await.is_empty(),
-            "and a key for a transfer that is gone is worth nothing"
-        );
-    }
-
-    #[tokio::test]
-    async fn sweeping_leaves_a_transfer_that_is_still_running() {
-        let scratch = TempDir::new();
-        let dir = scratch.transfer_dir();
-
-        receive(&dir, "f-1", &[(0, b"abcd")]).await;
-
-        let manifests = tokio::sync::Mutex::new(HashMap::from([(
-            "t-manifest".to_string(),
-            Arc::new(tokio::sync::Mutex::new(
-                manifest::load_or_default(&dir, "t-manifest").await,
-            )),
-        )]));
-        let keys = tokio::sync::RwLock::new(HashMap::from([("t-manifest".to_string(), [7u8; 32])]));
-
-        let ttl = Duration::from_secs(60);
-        let active: HashSet<String> = ["t-manifest".to_string()].into_iter().collect();
-
-        let removed = sweep_abandoned(
-            scratch.path(),
-            &active,
-            ttl,
-            SystemTime::now() + ttl + Duration::from_secs(1),
-            &manifests,
-            &keys,
-        )
-        .await;
-
-        assert!(removed.is_empty());
-        assert!(
-            dir.exists(),
-            "a live transfer is not swept, however old it looks"
-        );
-        assert_eq!(manifests.lock().await.len(), 1);
-        assert_eq!(keys.read().await.len(), 1);
-    }
-
-    #[tokio::test]
-    async fn a_chunk_whose_bytes_were_lost_is_dropped_rather_than_waited_for() {
-        let scratch = TempDir::new();
-        let (mut record, transfer_dir) = received(&scratch, "f-1").await;
-        let destination = scratch.path().join("out").join("a.bin");
-        let parts = transfer_dir.join("f-1");
-
-        fs::remove_file(manifest::part_path(&parts, 1))
-            .await
-            .expect("removing the part");
-
-        /*
-         * The chunk was recorded, so the gate is satisfied and the full check
-         * runs. The gate asks whether every chunk arrived, not whether it is
-         * still on disk: a chunk that arrived and then went missing is one the
-         * sender believes it has delivered, and waiting for it to be sent again
-         * would be waiting forever.
-         */
-        assert!(manifest::all_chunks_recorded(&record, "f-1", 3));
-
-        let verification = manifest::verify_and_prune(&mut record, &parts, "f-1", 3).await;
-
-        assert!(!verification.complete, "the file is not whole");
-        assert!(
-            verification.pruned,
-            "and the entry goes, which is what makes a resume ask for it again"
-        );
-        assert!(
-            !manifest::all_chunks_recorded(&record, "f-1", 3),
-            "so the file cannot be called complete"
-        );
-
-        assert!(
-            assemble_and_publish(&mut record, &transfer_dir, "f-1", 3, &destination)
-                .await
-                .is_err(),
-            "and nothing is published from a file that is missing a chunk"
-        );
-
-        assert!(!destination.exists());
-    }
-
-    #[tokio::test]
-    async fn an_unknown_transfer_is_not_found() {
-        let scratch = TempDir::new();
-
-        // No live session and nothing on disk: the receiver has never heard of
-        // it. `NOT_FOUND` is what the chunk path already answers for a transfer
-        // it holds no state for.
-        let result = resume_state("t-nobody", false, &scratch.transfer_dir()).await;
-
-        let (status, message) = result.expect_err("an unknown transfer must not report");
-
-        assert_eq!(status, StatusCode::NOT_FOUND);
-        assert!(
-            message.contains("t-nobody"),
-            "the error must name the transfer: {message}"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_live_transfer_with_no_chunks_reports_empty_completion() {
-        let scratch = TempDir::new();
-
-        // A session exists but nothing has arrived yet.
-        let report = resume_state("t-manifest", true, &scratch.transfer_dir())
-            .await
-            .expect("a live transfer is known");
-
-        assert_eq!(report.transfer_id, "t-manifest");
-        assert!(
-            report.files.is_empty(),
-            "nothing received must be an empty report, not an error"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_transfer_restarted_with_a_manifest_is_known() {
-        let scratch = TempDir::new();
-        let dir = scratch.transfer_dir();
-
-        receive(&dir, "f-1", &[(0, b"chunk zero".as_slice())]).await;
-
-        // Not live — this is the state after the receiver restarted, with only
-        // the manifest on disk to go on.
-        let report = resume_state("t-manifest", false, &dir)
-            .await
-            .expect("a manifest on disk makes the transfer known");
-
-        assert_eq!(report.files.len(), 1);
-        assert_eq!(report.files[0].file_id, "f-1");
-    }
-
-    #[tokio::test]
-    async fn completed_chunks_are_reported_with_everything_a_sender_needs() {
-        let scratch = TempDir::new();
-        let dir = scratch.transfer_dir();
-
-        receive(
-            &dir,
-            "f-1",
-            &[(0, b"chunk zero".as_slice()), (1, b"chunk one".as_slice())],
-        )
-        .await;
-        receive(&dir, "f-2", &[(0, b"other file".as_slice())]).await;
-
-        let report = resume_state("t-manifest", true, &dir).await.expect("known");
-
-        assert_eq!(report.files.len(), 2);
-
-        let first = report
-            .files
-            .iter()
-            .find(|file| file.file_id == "f-1")
-            .expect("f-1 reported");
-
-        assert_eq!(first.chunks.len(), 2);
-        assert_eq!(first.chunks[0].chunk_index, 0);
-        assert_eq!(first.chunks[0].chunk_length, 10);
-        assert_eq!(
-            first.chunks[0].chunk_hash,
-            manifest::sha256_hex(b"chunk zero")
-        );
-        assert_eq!(first.chunks[1].chunk_index, 1);
-    }
-
-    #[tokio::test]
-    async fn stale_chunks_are_not_reported() {
-        let scratch = TempDir::new();
-        let dir = scratch.transfer_dir();
-
-        receive(
-            &dir,
-            "f-1",
-            &[(0, b"chunk zero".as_slice()), (1, b"chunk one!".as_slice())],
-        )
-        .await;
-
-        // The bytes behind chunk 1 change after the manifest recorded them.
-        fs::write(manifest::part_path(&dir.join("f-1"), 1), b"CHUNK ONE!")
-            .await
-            .expect("altering the part");
-
-        let report = resume_state("t-manifest", true, &dir).await.expect("known");
-
-        assert_eq!(
-            report.files[0].chunks.len(),
-            1,
-            "a chunk that no longer verifies must not be offered as held"
-        );
-        assert_eq!(report.files[0].chunks[0].chunk_index, 0);
-    }
-
-    #[tokio::test]
-    async fn the_report_carries_no_chunk_data() {
-        let scratch = TempDir::new();
-        let dir = scratch.transfer_dir();
-
-        receive(&dir, "f-1", &[(0, b"chunk zero".as_slice())]).await;
-
-        let report = resume_state("t-manifest", true, &dir).await.expect("known");
-
-        // Serialising is the contract: the response must describe chunks
-        // without carrying a single byte of them.
-        let json = serde_json::to_string(&report).expect("serialise");
-
-        assert!(!json.contains("chunk zero"), "no chunk bytes in the report");
-
-        let value: serde_json::Value = serde_json::from_str(&json).expect("parse");
-
-        assert_eq!(value["transfer_id"], "t-manifest");
-        assert_eq!(value["files"][0]["file_id"], "f-1");
-        assert_eq!(value["files"][0]["chunks"][0]["chunk_index"], 0);
-        assert_eq!(value["files"][0]["chunks"][0]["chunk_length"], 10);
-        assert_eq!(
-            value["files"][0]["chunks"][0]["chunk_hash"],
-            manifest::sha256_hex(b"chunk zero")
-        );
-    }
-
-    #[tokio::test]
-    async fn a_transfer_restart_reports_the_same_chunks() {
-        let scratch = TempDir::new();
-        let dir = scratch.transfer_dir();
-
-        receive(
-            &dir,
-            "f-1",
-            &[(0, b"chunk zero".as_slice()), (1, b"chunk one".as_slice())],
-        )
-        .await;
-
-        // Before the restart: the session is live.
-        let before = resume_state("t-manifest", true, &dir).await.expect("live");
-
-        // After: nothing in memory, and the same answer must come off disk.
-        let after = resume_state("t-manifest", false, &dir)
-            .await
-            .expect("known");
-
-        assert_eq!(
-            serde_json::to_value(&after).expect("serialise"),
-            serde_json::to_value(&before).expect("serialise"),
-            "the resume report must be identical across a restart"
-        );
-    }
-
-    #[tokio::test]
-    async fn an_unreadable_manifest_reports_nothing_rather_than_failing() {
-        let scratch = TempDir::new();
-        let dir = scratch.transfer_dir();
-
-        fs::create_dir_all(&dir).await.expect("mkdir");
-        fs::write(manifest::manifest_path(&dir), b"not json")
-            .await
-            .expect("writing a corrupt manifest");
-
-        // The transfer existed — there is a manifest — so it is not unknown.
-        // The honest answer is that nothing is verified.
-        let report = resume_state("t-manifest", false, &dir)
-            .await
-            .expect("a transfer with a manifest is known");
-
-        assert!(report.files.is_empty());
-    }
-
-    /// The receiver's own interruption has to outlive a refetch and a restart:
-    /// the control plane keeps the transfer at its old status, so this set is
-    /// what puts it back in the list.
-    #[tokio::test]
-    async fn an_interrupted_transfer_is_remembered_across_a_restart() {
-        struct Host(PathBuf);
-
-        impl ReceiverHost for Host {
-            fn downloads_root(&self) -> Result<PathBuf, String> {
-                Ok(self.0.clone())
-            }
-
-            fn available_space(&self, _path: &Path) -> Result<u64, String> {
-                Ok(u64::MAX)
-            }
-
-            fn device_private_key(&self) -> Result<String, String> {
-                Ok(String::new())
-            }
-
-            fn device_public_key(&self) -> Result<String, String> {
-                Ok(String::new())
-            }
-        }
-
-        let scratch = TempDir::new();
-        let root = scratch.path().to_path_buf();
-
-        let state = ReceiverState::new(
-            Arc::new(Host(root.join("downloads"))),
-            Arc::new(vilsend_core::RecordingEventSink::new()),
-            root.clone(),
-        );
-
-        state.mark_interrupted("t-1").await;
-
-        assert_eq!(state.interrupted_transfers().await, vec!["t-1".to_owned()]);
-
-        let restarted = ReceiverState::new(
-            Arc::new(Host(root.join("downloads"))),
-            Arc::new(vilsend_core::RecordingEventSink::new()),
-            root,
-        );
-
-        assert_eq!(
-            restarted.interrupted_transfers().await,
-            vec!["t-1".to_owned()],
-            "a restart must not forget what the receiver stopped"
-        );
-
-        restarted.clear_interrupted("t-1").await;
-
-        assert!(restarted.interrupted_transfers().await.is_empty());
-    }
-}
+#[path = "writer_tests.rs"]
+mod writer_tests;

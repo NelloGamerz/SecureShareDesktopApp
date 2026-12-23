@@ -213,7 +213,7 @@ pub(crate) async fn accept(
     let hash_started = std::time::Instant::now();
 
     let (plaintext, chunk_hash) = tokio::task::spawn_blocking(move || {
-        let digest = manifest::sha256_hex(&plaintext);
+        let digest = crate::transfer::hash::hex(&plaintext);
 
         (plaintext, digest)
     })

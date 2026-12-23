@@ -61,5 +61,44 @@ pub enum TransferError {
     /// instead of a generic transfer failure.
     #[error("sender authentication failed: {0}")]
     SenderAuthenticationFailed(#[from] crate::transfer::auth::AuthError),
+    /// The request did not carry an acceptable transfer credential.
+    #[error("{0}")]
+    Unauthorized(String),
+    /// The request conflicts with the transfer's current state.
+    #[error("{0}")]
+    Conflict(String),
+    /// The receiver refused what the sender sent, without the transfer itself
+    /// being at fault.
+    #[error("{0}")]
+    Unprocessable(String),
+    /// The receiver has no room to store the transfer.
+    #[error("{0}")]
+    InsufficientStorage(String),
 }
+
 pub type Result<T> = std::result::Result<T, TransferError>;
+
+/// The one place a transfer error becomes an HTTP response for the receiver's
+/// routes: handlers return `TransferError` and never choose a status themselves.
+impl axum::response::IntoResponse for TransferError {
+    fn into_response(self) -> axum::response::Response {
+        use axum::http::StatusCode;
+
+        let status = match self {
+            Self::NotFound(_) => StatusCode::NOT_FOUND,
+            Self::Invalid(_) | Self::Crypto(_) | Self::Compression(_) | Self::Protocol(_) => {
+                StatusCode::BAD_REQUEST
+            }
+            Self::Unauthorized(_) | Self::SenderAuthenticationFailed(_) => StatusCode::UNAUTHORIZED,
+            Self::Conflict(_) | Self::ChunksMissing { .. } => StatusCode::CONFLICT,
+            Self::IntegrityMismatch { .. } | Self::Unprocessable(_) => {
+                StatusCode::UNPROCESSABLE_ENTITY
+            }
+            Self::InsufficientStorage(_) => StatusCode::INSUFFICIENT_STORAGE,
+            Self::Http(_) | Self::Receiver(_) => StatusCode::BAD_GATEWAY,
+            Self::Io(_) | Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+
+        (status, self.to_string()).into_response()
+    }
+}

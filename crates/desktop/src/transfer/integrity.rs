@@ -28,7 +28,7 @@
 
 use crate::models::file_info::{modified_nanos, FileInfo};
 use crate::transfer::errors::{Result, TransferError};
-use crate::transfer::manifest::sha256_hex;
+use crate::transfer::hash;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -608,7 +608,7 @@ fn read_chunk(path: &Path, offset: u64, length: usize) -> std::io::Result<(Vec<u
 
     source.read_exact(&mut bytes)?;
 
-    let sha256 = sha256_hex(&bytes);
+    let sha256 = hash::hex(&bytes);
 
     Ok((bytes, sha256))
 }
@@ -726,7 +726,7 @@ mod tests {
 
         assert_eq!(
             expected.files[0].sha256,
-            sha256_hex(&bytes),
+            hash::hex(&bytes),
             "the final check has to be against the file the sender holds"
         );
     }
@@ -764,7 +764,7 @@ mod tests {
 
         assert_eq!(
             planned.sha256,
-            sha256_hex(&bytes),
+            hash::hex(&bytes),
             "the whole-file digest is over the bytes in file order"
         );
     }
@@ -845,8 +845,8 @@ mod tests {
 
         assert_eq!(planned.chunks.len(), 1, "the chunker sends one chunk");
         assert_eq!(planned.chunks[0].length, 0);
-        assert_eq!(planned.chunks[0].sha256, sha256_hex(b""));
-        assert_eq!(planned.sha256, sha256_hex(b""));
+        assert_eq!(planned.chunks[0].sha256, hash::hex(b""));
+        assert_eq!(planned.sha256, hash::hex(b""));
     }
 
     /*
@@ -914,7 +914,7 @@ mod tests {
 
         assert_eq!(
             again.files[0].sha256,
-            sha256_hex(b"0123456789"),
+            hash::hex(b"0123456789"),
             "the new plan has to describe the bytes the file holds now"
         );
         assert_ne!(again, first);
@@ -979,7 +979,7 @@ mod tests {
 
         assert_eq!(again, first);
         assert_eq!(again.files[0].chunks.len(), 1);
-        assert_eq!(again.files[0].chunks[0].sha256, sha256_hex(b""));
+        assert_eq!(again.files[0].chunks[0].sha256, hash::hex(b""));
     }
 
     #[tokio::test]
@@ -999,7 +999,7 @@ mod tests {
             assert_eq!(planned.file_id, file.id, "input order is kept");
             assert_eq!(
                 planned.sha256,
-                sha256_hex(&fs::read(&file.path).await.expect("reading the source"))
+                hash::hex(&fs::read(&file.path).await.expect("reading the source"))
             );
         }
     }
