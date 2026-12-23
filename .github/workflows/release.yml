@@ -607,18 +607,14 @@ jobs:
             -ErrorAction SilentlyContinue
 
           if (-not $makeAppx) {
-            $makeAppxCandidates = @(
-              "$env:ProgramFiles(x86)\Windows Kits\10\App Certification Kit\MakeAppx.exe",
-              "$env:ProgramFiles(x86)\Windows Kits\10\bin\x64\MakeAppx.exe",
-              "$env:ProgramFiles(x86)\Windows Kits\10\bin\10.0.26100.0\x64\MakeAppx.exe"
-            )
-
-            foreach ($candidate in $makeAppxCandidates) {
-              if (Test-Path -LiteralPath $candidate) {
-                $makeAppx = Get-Item -LiteralPath $candidate
-                break
-              }
-            }
+            $makeAppx = Get-ChildItem `
+              -Path "${env:ProgramFiles(x86)}\Windows Kits\10\bin" `
+              -Recurse `
+              -Filter "MakeAppx.exe" `
+              -ErrorAction SilentlyContinue |
+              Where-Object { $_.FullName -match '\\x64\\' } |
+              Sort-Object FullName -Descending |
+              Select-Object -First 1
           }
 
           if (-not $makeAppx) {
@@ -627,7 +623,7 @@ jobs:
           }
 
           Write-Host "Using MakeAppx:"
-          Write-Host $makeAppx.Source
+          Write-Host $makeAppx.FullName
 
           $output = Join-Path `
             $PWD `
@@ -638,7 +634,7 @@ jobs:
             -Force `
             -Path "store-package" | Out-Null
 
-          & $makeAppx.Source pack `
+          & $makeAppx.FullName pack `
             /d "$env:MSIX_PACKAGE_ROOT" `
             /p "$output" `
             /o
