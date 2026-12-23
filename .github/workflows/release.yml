@@ -72,7 +72,6 @@ jobs:
     env:
       TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
       TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-      RUSTC_WRAPPER: sccache
 
     steps:
       - name: Checkout
@@ -102,21 +101,8 @@ jobs:
           echo "active toolchain: $active (pinned: $channel)"
           rustup show
 
-      - name: Setup sccache
-        uses: mozilla-actions/sccache-action@v0.0.9
-
       - name: Cache Rust
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-
-          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
-
-          restore-keys: |
-            ${{ runner.os }}-cargo-
+        uses: Swatinem/rust-cache@v2
 
       - name: Install Linux dependencies
         if: matrix.platform == 'ubuntu-latest'
@@ -129,44 +115,7 @@ jobs:
             librsvg2-dev
 
       - name: Install frontend dependencies
-        run: npm ci
-
-      - name: Check frontend env
-        shell: bash
-        run: |
-          echo "CLERK KEY EXISTS:"
-          if [ -z "$VITE_CLERK_PUBLISHABLE_KEY" ]; then
-            echo "MISSING"
-          else
-            echo "FOUND"
-          fi
-
-          echo "CLERK OAUTH CLIENT ID:"
-          if [ -z "$VITE_CLERK_OAUTH_CLIENT_ID" ]; then
-            echo "MISSING"
-          else
-            echo "FOUND"
-          fi
-
-          echo "CLERK OAUTH REDIRECT URI:"
-          echo "$VITE_CLERK_OAUTH_REDIRECT_URI"
-
-          echo "CLERK OAUTH SCOPES:"
-          echo "$VITE_CLERK_OAUTH_SCOPES"
-
-          echo "API URL:"
-          echo "$VITE_API_BASE_URL"
-
-          echo "APP NAME:"
-          echo "$VITE_APP_NAME"
-
-        env:
-          VITE_CLERK_PUBLISHABLE_KEY: ${{ secrets.VITE_CLERK_PUBLISHABLE_KEY }}
-          VITE_CLERK_OAUTH_CLIENT_ID: ${{ secrets.VITE_CLERK_OAUTH_CLIENT_ID }}
-          VITE_CLERK_OAUTH_REDIRECT_URI: ${{ secrets.VITE_CLERK_OAUTH_REDIRECT_URI }}
-          VITE_CLERK_OAUTH_SCOPES: ${{ secrets.VITE_CLERK_OAUTH_SCOPES }}
-          VITE_API_BASE_URL: ${{ secrets.VITE_API_BASE_URL }}
-          VITE_APP_NAME: ${{ secrets.VITE_APP_NAME }}
+        run: npm ci --prefer-offline
 
       - name: Build Tauri App
         uses: tauri-apps/tauri-action@v1
@@ -210,9 +159,6 @@ jobs:
     needs: tag
     runs-on: windows-latest
 
-    env:
-      RUSTC_WRAPPER: sccache
-
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -241,24 +187,11 @@ jobs:
           echo "active toolchain: $active (pinned: $channel)"
           rustup show
 
-      - name: Setup sccache
-        uses: mozilla-actions/sccache-action@v0.0.9
-
       - name: Cache Rust
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-
-          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}-store
-
-          restore-keys: |
-            ${{ runner.os }}-cargo-
+        uses: Swatinem/rust-cache@v2
 
       - name: Install frontend dependencies
-        run: npm ci
+        run: npm ci --prefer-offline
 
       # ------------------------------------------------------------
       # BUILD TAURI APPLICATION
@@ -719,15 +652,6 @@ jobs:
           name: windows-store-msix
           path: ./store-package/
 
-      - name: Display Store package
-        run: |
-          echo "Microsoft Store MSIX package:"
-          echo "--------------------------------"
-
-          ls -lah store-package/
-
-          echo "--------------------------------"
-
       - name: Verify exactly one MSIX
         shell: bash
         run: |
@@ -852,15 +776,6 @@ jobs:
           gh release download "${{ needs.tag.outputs.tag }}" \
             --dir release
 
-      - name: Check downloaded files
-        run: |
-          echo "Downloaded release files:"
-          echo "--------------------------------"
-
-          find release -maxdepth 1 -type f -printf '%f\n' | sort
-
-          echo "--------------------------------"
-
       - name: Verify latest.json exists
         run: |
           if [ ! -f "release/latest.json" ]; then
@@ -934,15 +849,6 @@ jobs:
           print("latest.json successfully updated.")
           PY
 
-      - name: Show final latest.json
-        run: |
-          echo "Final latest.json:"
-          echo "================================"
-
-          cat release/latest.json
-
-          echo "================================"
-
       - name: Configure Cloudflare R2 credentials
         run: |
           echo "AWS_ACCESS_KEY_ID=${{ secrets.R2_ACCESS_KEY_ID }}" >> "$GITHUB_ENV"
@@ -975,7 +881,115 @@ jobs:
 
           echo "latest.json uploaded successfully."
 
-      - name: Verify R2 updater URL
+  # ============================================================
+  # CLOUDFLARE R2 RELEASE RETENTION
+  #
+  # Keeps the latest 5 semantic versions under releases/ and
+  # store/ independently. Dry-run unless
+  # vars.R2_CLEANUP_DRY_RUN is explicitly set to "false".
+  # ============================================================
+  cleanup-old-r2-releases:
+    needs: [upload-updater, upload-windows-store-to-r2]
+
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Delete old R2 releases
+        shell: bash
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          R2_ENDPOINT: https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          DRY_RUN: ${{ vars.R2_CLEANUP_DRY_RUN || 'true' }}
+
         run: |
-          echo "Updater endpoint:"
-          echo "https://update.vilsend.in/latest.json"
+          set -euo pipefail
+
+          KEEP=5
+
+          if [ "$DRY_RUN" != "false" ]; then
+            echo "Dry run enabled (set vars.R2_CLEANUP_DRY_RUN=false to delete)."
+          else
+            echo "Dry run disabled: old versions will be deleted."
+          fi
+
+          for prefix in releases store; do
+            echo "============================================================"
+            echo "Prefix: ${prefix}/"
+            echo "============================================================"
+
+            listing=$(aws s3api list-objects-v2 \
+              --bucket "$R2_BUCKET" \
+              --prefix "${prefix}/" \
+              --delimiter / \
+              --query 'CommonPrefixes[].Prefix' \
+              --output json \
+              --endpoint-url "$R2_ENDPOINT")
+
+            # Strictly match vMAJOR.MINOR.PATCH, sort numerically, keep newest 5.
+            parsed=$(printf '%s' "$listing" | python3 -c '
+          import json, re, sys
+
+          raw = sys.stdin.read().strip()
+          data = json.loads(raw) if raw else None
+          prefixes = data if isinstance(data, list) else []
+          prefix = sys.argv[1]
+          pattern = re.compile(r"^" + re.escape(prefix) + r"/v(\d+)\.(\d+)\.(\d+)/$")
+
+          versions = []
+          for item in prefixes:
+              if not isinstance(item, str):
+                  continue
+              match = pattern.match(item)
+              if match:
+                  versions.append((tuple(int(part) for part in match.groups()), item))
+
+          versions.sort(key=lambda entry: entry[0], reverse=True)
+
+          for _, item in versions[:5]:
+              print("KEEP\t" + item)
+          for _, item in versions[5:]:
+              print("DELETE\t" + item)
+          ' "${prefix}")
+
+            retained=()
+            obsolete=()
+
+            while IFS=$'\t' read -r action path; do
+              [ -z "${action:-}" ] && continue
+              if [ "$action" = "KEEP" ]; then
+                retained+=("$path")
+              elif [ "$action" = "DELETE" ]; then
+                obsolete+=("$path")
+              fi
+            done <<< "$parsed"
+
+            echo "Retained versions (${#retained[@]}):"
+            for path in "${retained[@]+"${retained[@]}"}"; do
+              echo "  $path"
+            done
+
+            echo "Versions to delete (${#obsolete[@]}):"
+            for path in "${obsolete[@]+"${obsolete[@]}"}"; do
+              echo "  $path"
+            done
+
+            if [ "${#obsolete[@]}" -eq 0 ]; then
+              echo "Nothing to delete under ${prefix}/."
+              continue
+            fi
+
+            if [ "$DRY_RUN" != "false" ]; then
+              echo "DRY RUN: skipping deletions under ${prefix}/."
+              continue
+            fi
+
+            for path in "${obsolete[@]}"; do
+              echo "Deleting s3://${R2_BUCKET}/${path}"
+              aws s3 rm "s3://${R2_BUCKET}/${path}" \
+                --recursive \
+                --endpoint-url "$R2_ENDPOINT"
+            done
+          done
