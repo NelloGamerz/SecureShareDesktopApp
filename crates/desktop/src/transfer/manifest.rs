@@ -46,9 +46,8 @@
 //!   corruption.
 
 use crate::models::file_info::modified_nanos;
-use crate::transfer::{atomic_file, report::Telemetry};
+use crate::transfer::{atomic_file, hash, report::Telemetry};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::{
     collections::{hash_map::DefaultHasher, HashMap},
     hash::{Hash, Hasher},
@@ -630,12 +629,6 @@ pub fn manifest_path(transfer_dir: &Path) -> PathBuf {
     transfer_dir.join(MANIFEST_FILE)
 }
 
-/// Hex SHA-256 of a plaintext chunk — the digest [`ChunkEntry::chunk_hash`]
-/// holds.
-pub fn sha256_hex(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
-}
-
 /// Read a transfer's manifest.
 ///
 /// `Ok(None)` means there is no manifest, which is the ordinary state of a
@@ -1074,22 +1067,12 @@ pub async fn part_matches(part: &Path, entry: &ChunkEntry) -> bool {
     }
 
     match fs::read(part).await {
-        Ok(bytes) => sha256_off_thread(bytes)
+        Ok(bytes) => hash::hex_off_thread(bytes)
             .await
             .map(|digest| digest == entry.chunk_hash)
             .unwrap_or(false),
         Err(_) => false,
     }
-}
-
-/// SHA-256 of `bytes`, on the blocking pool.
-///
-/// Hashing a chunk is a few milliseconds of pure CPU at the default chunk size.
-/// Doing it inline would stall every other task on the runtime for that long.
-pub async fn sha256_off_thread(bytes: Vec<u8>) -> io::Result<String> {
-    tokio::task::spawn_blocking(move || sha256_hex(&bytes))
-        .await
-        .map_err(io::Error::other)
 }
 
 /// The path of one chunk's `.part` file inside a file's parts directory.
@@ -1158,7 +1141,7 @@ async fn read_range(path: &Path, offset: u64, length: u64) -> Option<Vec<u8>> {
 /// Whether the assembly file still holds what a chunk's entry says, at `offset`.
 pub async fn chunk_matches(path: &Path, offset: u64, entry: &ChunkEntry) -> bool {
     match read_range(path, offset, entry.chunk_length).await {
-        Some(bytes) if bytes.len() as u64 == entry.chunk_length => sha256_off_thread(bytes)
+        Some(bytes) if bytes.len() as u64 == entry.chunk_length => hash::hex_off_thread(bytes)
             .await
             .map(|digest| digest == entry.chunk_hash)
             .unwrap_or(false),
@@ -1241,7 +1224,7 @@ pub async fn part_digest(part: &Path) -> Option<(u64, String)> {
     let bytes = fs::read(part).await.ok()?;
     let length = bytes.len() as u64;
 
-    let digest = sha256_off_thread(bytes).await.ok()?;
+    let digest = hash::hex_off_thread(bytes).await.ok()?;
 
     Some((length, digest))
 }
@@ -1708,7 +1691,7 @@ pub(crate) mod test_support {
         file_id: &str,
         chunks: &[(u64, &[u8])],
     ) -> crate::transfer::integrity::ExpectedFile {
-        use super::sha256_hex;
+        use crate::transfer::hash::hex;
         use crate::transfer::integrity::{ExpectedChunk, ExpectedFile};
 
         let mut whole = Vec::new();
@@ -1720,7 +1703,7 @@ pub(crate) mod test_support {
             described.push(ExpectedChunk {
                 index: *index,
                 length: bytes.len() as u64,
-                sha256: sha256_hex(bytes),
+                sha256: hex(bytes),
             });
         }
 
@@ -1728,7 +1711,7 @@ pub(crate) mod test_support {
             file_id: file_id.to_string(),
             relative_path: "a.bin".to_string(),
             size: whole.len() as u64,
-            sha256: sha256_hex(&whole),
+            sha256: hex(&whole),
             chunks: described,
         }
     }
@@ -1745,7 +1728,7 @@ mod tests {
             file_id: file_id.to_string(),
             chunk_index: index,
             chunk_length: bytes.len() as u64,
-            chunk_hash: sha256_hex(bytes),
+            chunk_hash: hash::hex(bytes),
             offset: None,
             written_nanos: None,
         }
@@ -1783,7 +1766,7 @@ mod tests {
                 file_id: "f-1".into(),
                 chunk_index: 3,
                 chunk_length: payload.len() as u64,
-                chunk_hash: sha256_hex(payload),
+                chunk_hash: hash::hex(payload),
                 offset: None,
                 written_nanos: None,
             })
@@ -1889,7 +1872,7 @@ mod tests {
         assert!(recovered.entry("f-1", 1).is_some());
         assert_eq!(
             recovered.entry("f-1", 1).expect("present").chunk_hash,
-            sha256_hex(b"second chunk")
+            hash::hex(b"second chunk")
         );
     }
 
@@ -1910,7 +1893,7 @@ mod tests {
         );
         assert_eq!(
             manifest.entry("f-1", 0).expect("present").chunk_hash,
-            sha256_hex(b"second attempt that is longer")
+            hash::hex(b"second attempt that is longer")
         );
 
         store(&dir, &manifest).await.expect("storing");
@@ -2654,17 +2637,17 @@ mod tests {
                 CompletedChunk {
                     chunk_index: 0,
                     chunk_length: 8,
-                    chunk_hash: sha256_hex(b"one zero"),
+                    chunk_hash: hash::hex(b"one zero"),
                 },
                 CompletedChunk {
                     chunk_index: 1,
                     chunk_length: 7,
-                    chunk_hash: sha256_hex(b"one one"),
+                    chunk_hash: hash::hex(b"one one"),
                 },
             ]
         );
         assert_eq!(second.chunks.len(), 1);
-        assert_eq!(second.chunks[0].chunk_hash, sha256_hex(b"two zero"));
+        assert_eq!(second.chunks[0].chunk_hash, hash::hex(b"two zero"));
     }
 
     #[tokio::test]
@@ -2846,11 +2829,11 @@ mod tests {
         // Pinned by value: the empty string's SHA-256, so a change of algorithm
         // or encoding is a deliberate act rather than a silent one.
         assert_eq!(
-            sha256_hex(b""),
+            hash::hex(b""),
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         );
         assert_eq!(
-            sha256_hex(b"abc"),
+            hash::hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
     }
@@ -3053,7 +3036,7 @@ mod tests {
             reloaded
                 .entry("f-1", 2)
                 .map(|entry| entry.chunk_hash.as_str()),
-            Some(sha256_hex(bytes).as_str()),
+            Some(hash::hex(bytes).as_str()),
             "the journal is replayed over the (absent) manifest"
         );
     }
@@ -3294,7 +3277,7 @@ mod tests {
 
         assert_eq!(
             manifest.entry("f-1", 0).expect("still recorded").chunk_hash,
-            sha256_hex(b"retried")
+            hash::hex(b"retried")
         );
     }
 
