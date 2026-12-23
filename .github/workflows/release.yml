@@ -77,6 +77,19 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      # The tag is the version of the release; Cargo.toml's version is what
+      # Tauri puts in artifact filenames and latest.json. Leaving it stale
+      # shipped v1.0.8 folders containing v1.0.4 installers.
+      - name: Set app version from release tag
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.tag.outputs.tag }}
+        run: |
+          version="${RELEASE_TAG#v}"
+          test "$version" != "$RELEASE_TAG" || { echo "::error::tag must start with v"; exit 1; }
+          sed -i -E "s/^version = \"[^\"]+\"/version = \"${version}\"/" crates/desktop/Cargo.toml
+          grep -m1 '^version' crates/desktop/Cargo.toml
+
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
@@ -162,6 +175,16 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Set app version from release tag
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.tag.outputs.tag }}
+        run: |
+          version="${RELEASE_TAG#v}"
+          test "$version" != "$RELEASE_TAG" || { echo "::error::tag must start with v"; exit 1; }
+          sed -i -E "s/^version = \"[^\"]+\"/version = \"${version}\"/" crates/desktop/Cargo.toml
+          grep -m1 '^version' crates/desktop/Cargo.toml
 
       - name: Setup Node
         uses: actions/setup-node@v4
@@ -885,8 +908,8 @@ jobs:
   # CLOUDFLARE R2 RELEASE RETENTION
   #
   # Keeps the latest 5 semantic versions under releases/ and
-  # store/ independently. Dry-run unless
-  # vars.R2_CLEANUP_DRY_RUN is explicitly set to "false".
+  # store/ independently. Deletes by default; set
+  # vars.R2_CLEANUP_DRY_RUN=true to dry-run.
   # ============================================================
   cleanup-old-r2-releases:
     needs: [upload-updater, upload-windows-store-to-r2]
@@ -902,7 +925,8 @@ jobs:
           AWS_DEFAULT_REGION: auto
           R2_ENDPOINT: https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com
           R2_BUCKET: ${{ secrets.R2_BUCKET }}
-          DRY_RUN: ${{ vars.R2_CLEANUP_DRY_RUN || 'true' }}
+          # Set vars.R2_CLEANUP_DRY_RUN=true to pause deletions.
+          DRY_RUN: ${{ vars.R2_CLEANUP_DRY_RUN || 'false' }}
 
         run: |
           set -euo pipefail
