@@ -20,7 +20,7 @@ export function InviteMembers({ invites, onChange }: InviteMembersProps) {
     if (!trimmed) return;
     const result = emailSchema.safeParse(trimmed);
     if (!result.success) {
-      setError(result.error.errors[0]?.message ?? 'Invalid email');
+      setError(result.error.issues[0]?.message ?? 'Invalid email');
       return;
     }
     if (invites.includes(trimmed.toLowerCase())) {
