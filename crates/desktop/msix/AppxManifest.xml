@@ -4,7 +4,7 @@
   xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
   xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
   xmlns:desktop="http://schemas.microsoft.com/appx/manifest/desktop/windows10"
-  xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedCapabilities"
+  xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
   IgnorableNamespaces="uap desktop rescap">
 
   <!--
@@ -47,6 +47,7 @@
 
       <uap:VisualElements
         AppListEntry="none"
+        BackgroundColor="transparent"
         DisplayName="VilSend"
         Description="VilSend"
         Square150x150Logo="Assets\Square150x150Logo.png"
