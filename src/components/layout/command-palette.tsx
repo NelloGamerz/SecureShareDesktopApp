@@ -12,13 +12,14 @@ import { useUIStore } from '@/store/ui-store';
 import { useNavigate } from 'react-router-dom';
 import { Search } from 'lucide-react';
 import { useEffect } from 'react';
-import { useCanAccessMembers } from '@/features/auth/auth-hooks';
+import { useCanAccessAuditLogs, useCanAccessMembers } from '@/features/auth/auth-hooks';
 
 export function CommandPalette() {
   const open = useUIStore((s) => s.commandOpen);
   const setOpen = useUIStore((s) => s.setCommandOpen);
   const navigate = useNavigate();
   const { canAccessMembers } = useCanAccessMembers();
+  const { canAccessAuditLogs } = useCanAccessAuditLogs();
 
   // Global ⌘K / Ctrl+K shortcut
   useEffect(() => {
@@ -45,7 +46,11 @@ export function CommandPalette() {
 
         <CommandGroup heading="Navigation">
           {navItems
-            .filter((item) => (item.to === '/members' ? canAccessMembers : true))
+            .filter((item) => {
+              if (item.to === '/members') return canAccessMembers;
+              if (item.to === '/audit-logs') return canAccessAuditLogs;
+              return true;
+            })
             .map((item) => (
             <CommandItem
               key={item.to}
@@ -83,14 +88,6 @@ export function CommandPalette() {
               <span>Invite a member</span>
             </CommandItem>
           )}
-          <CommandItem
-            value="billing upgrade plan"
-            onSelect={() => run('/billing')}
-            className="gap-2.5"
-          >
-            <Search className="h-4 w-4 text-muted-foreground" />
-            <span>Upgrade plan</span>
-          </CommandItem>
         </CommandGroup>
       </CommandList>
     </CommandDialog>

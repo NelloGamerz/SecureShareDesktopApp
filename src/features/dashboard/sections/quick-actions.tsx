@@ -1,7 +1,6 @@
 import { motion } from 'framer-motion';
 import {
   ArrowUpFromLine,
-  CreditCard,
   HardDrive,
   UserPlus,
   type LucideIcon,
@@ -44,13 +43,6 @@ const actions: QuickAction[] = [
     description: 'Add a teammate',
     to: '/members',
     accent: 'hsl(280, 65%, 60%)',
-  },
-  {
-    icon: CreditCard,
-    label: 'Upgrade plan',
-    description: 'Scale your workspace',
-    to: '/billing',
-    accent: 'hsl(30, 80%, 55%)',
   },
 ];
 

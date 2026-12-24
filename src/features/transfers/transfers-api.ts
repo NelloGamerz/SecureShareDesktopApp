@@ -40,6 +40,7 @@ export interface TransferResponse {
   updatedAt: string;
   uploadedBytes: number;
   totalBytes: number;
+  completedIn?: number | null; // seconds from start to completion
   // Live fields; the REST payload does not carry them — the transfer-progress
   // listener fills them in while a transfer is running.
   percentage?: number;

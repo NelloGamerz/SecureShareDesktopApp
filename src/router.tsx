@@ -14,7 +14,7 @@ import { SignInPage } from "@/features/auth/sign-in-page";
 import { SignUpPage } from "@/features/auth/sign-up-page";
 import { ForgotPasswordPage } from "@/features/auth/forgot-password-page";
 import { VerifyEmailPage } from "@/features/auth/verify-email-page";
-import { useCanAccessBilling, useCanAccessMembers } from "@/features/auth/auth-hooks";
+import { useCanAccessMembers, useCanAccessAuditLogs } from "@/features/auth/auth-hooks";
 
 // Lazy pages
 // const DashboardPage = lazy(() =>
@@ -71,11 +71,17 @@ const MembersPage = lazy(() =>
   })),
 );
 
-const BillingPage = lazy(() =>
-  import("@/features/billing/billing-page").then((m) => ({
-    default: m.BillingPage,
+const AuditLogsPage = lazy(() =>
+  import("@/features/organization/audit-logs-page").then((m) => ({
+    default: m.AuditLogsPage,
   })),
 );
+
+// const BillingPage = lazy(() =>
+//   import("@/features/billing/billing-page").then((m) => ({
+//     default: m.BillingPage,
+//   })),
+// );
 
 // const ActivityPage = lazy(() =>
 //   import("@/features/activity/activity-page").then((m) => ({
@@ -111,15 +117,15 @@ function RootRedirect() {
   return <Navigate to={isSignedIn ? "/organization" : "/sign-in"} replace />;
 }
 
-function BillingRouteGuard() {
-  const { isLoading } = useCanAccessBilling();
-
-  if (isLoading) {
-    return <LoadingScreen label="Checking access…" />;
-  }
-
-  return <BillingPage />;
-}
+// function BillingRouteGuard() {
+//   const { isLoading } = useCanAccessBilling();
+//
+//   if (isLoading) {
+//     return <LoadingScreen label="Checking access…" />;
+//   }
+//
+//   return <BillingPage />;
+// }
 
 function MembersRouteGuard() {
   const { canAccessMembers, isLoading } = useCanAccessMembers();
@@ -133,6 +139,20 @@ function MembersRouteGuard() {
   }
 
   return <MembersPage />;
+}
+
+function AuditLogsRouteGuard() {
+  const { canAccessAuditLogs, isLoading } = useCanAccessAuditLogs();
+
+  if (isLoading) {
+    return <LoadingScreen label="Checking access…" />;
+  }
+
+  if (!canAccessAuditLogs) {
+    return <Navigate to="/organization" replace />;
+  }
+
+  return <AuditLogsPage />;
 }
 
 export const router: RouteObject[] = [
@@ -212,9 +232,13 @@ export const router: RouteObject[] = [
         path: "/members",
         element: <MembersRouteGuard />,
       },
+      // {
+      //   path: "/billing",
+      //   element: <BillingRouteGuard />,
+      // },
       {
-        path: "/billing",
-        element: <BillingRouteGuard />,
+        path: "/audit-logs",
+        element: <AuditLogsRouteGuard />,
       },
       // {
       //   path: "/activity",

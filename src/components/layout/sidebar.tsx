@@ -6,7 +6,7 @@ import {
   type LucideIcon,
 } from 'lucide-react';
 import { NavLink, useLocation } from 'react-router-dom';
-import { useCanAccessBilling, useCanAccessMembers } from '@/features/auth/auth-hooks';
+import { useCanAccessBilling, useCanAccessMembers, useCanAccessAuditLogs } from '@/features/auth/auth-hooks';
 import { useOrganizationOverview } from '@/features/organization/organization-hooks';
 import { APP_NAME, navItems } from '@/lib/constants';
 import { useUIStore } from '@/store/ui-store';
@@ -17,6 +17,7 @@ export function Sidebar() {
   const toggleSidebar = useUIStore((s) => s.toggleSidebar);
   const { canAccessBilling } = useCanAccessBilling();
   const { canAccessMembers } = useCanAccessMembers();
+  const { canAccessAuditLogs } = useCanAccessAuditLogs();
   const { data: organizationOverview } = useOrganizationOverview();
 
   const organizationLabel =
@@ -30,6 +31,10 @@ export function Sidebar() {
     )
     .filter((item) => {
       if (item.to === '/members' && !canAccessMembers) {
+        return false;
+      }
+
+      if (item.to === '/audit-logs' && !canAccessAuditLogs) {
         return false;
       }
 

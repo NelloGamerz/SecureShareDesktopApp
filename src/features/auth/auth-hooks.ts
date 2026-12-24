@@ -62,6 +62,20 @@ export function useCanAccessMembers() {
 }
 
 /**
+ * Audit logs are org-only and restricted to owners/admins (the API returns
+ * 403 for members), so gate the route and nav before rendering anything.
+ */
+export function useCanAccessAuditLogs() {
+  const { data: profile, isLoading } = useCurrentUserProfile();
+
+  const canAccessAuditLogs =
+    profile?.organizationType === "ORGANIZATION" &&
+    (profile.memberRole === "OWNER" || profile.memberRole === "ADMIN");
+
+  return { canAccessAuditLogs, isLoading, profile };
+}
+
+/**
  * Returns a function that decides where to send the user after a successful
  * login or register. It invalidates the cached profile, refetches it, then
  * navigates to /onboarding or /dashboard based on `onboardingCompleted`.

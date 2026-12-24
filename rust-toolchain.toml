@@ -13,7 +13,7 @@ channel = "1.93.0"
 
 # `rustfmt` is the `cargo fmt` gate; `clippy` is the `-D warnings` gate. Both
 # are run by `.github/workflows/ci.yml`.
-components = ["rustfmt", "clippy"]
+components = ["rustfmt", "clippy", "rust-analyzer"]
 
 # The host triples of the three runners the release matrix uses. **No workflow
 # passes `--target`**, so nothing cross-compiles and nothing needs a target

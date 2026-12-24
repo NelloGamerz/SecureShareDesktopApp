@@ -105,3 +105,31 @@
     @apply bg-muted-foreground/40;
   }
 }
+
+/* Transfer list file name: on hover, swap the ellipsis for a looping right-to-left marquee. */
+.file-name-track {
+  display: none;
+  width: max-content;
+  white-space: nowrap;
+}
+
+.file-name-scroll[data-overflow="true"]:hover .file-name-compact {
+  display: none;
+}
+
+.file-name-scroll[data-overflow="true"]:hover .file-name-track {
+  display: flex;
+  animation: file-name-marquee var(--marquee-duration, 4s) linear infinite;
+}
+
+@keyframes file-name-marquee {
+  0% {
+    transform: translateX(0);
+  }
+  85% {
+    transform: translateX(-50%);
+  }
+  100% {
+    transform: translateX(-50%);
+  }
+}

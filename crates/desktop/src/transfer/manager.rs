@@ -51,7 +51,7 @@ pub(crate) const DESCRIBE_DIGESTS: bool = false;
 
 #[derive(Debug)]
 pub enum TransferEvent {
-    Completed(String),
+    Completed(String, u64),
     Failed(String, String),
     /// The transfer stopped without finishing — the connection or the peer
     /// went away — and can be resumed. The reason is for the backend's log.
@@ -740,7 +740,10 @@ impl UploadManager {
                         .finalize_report(&state, TransferStatus::Completed, None, None, None, false)
                         .await;
 
-                    TransferEvent::Completed(state.transfer_id.clone())
+                    TransferEvent::Completed(
+                        state.transfer_id.clone(),
+                        state.started_at.elapsed().as_secs(),
+                    )
                 }
                 Ok(()) => {
                     manager
@@ -781,7 +784,7 @@ impl UploadManager {
              */
             if matches!(
                 outcome,
-                TransferEvent::Completed(_) | TransferEvent::Failed(..)
+                TransferEvent::Completed(..) | TransferEvent::Failed(..)
             ) {
                 manager.persister.erase(&state.transfer_id).await;
             }
@@ -1167,7 +1170,10 @@ impl UploadManager {
 
             let _ = self
                 .transfer_events
-                .send(TransferEvent::Completed(transfer_id));
+                .send(TransferEvent::Completed(
+                    transfer_id,
+                    state.started_at.elapsed().as_secs(),
+                ));
 
             return Ok(state.snapshot());
         }

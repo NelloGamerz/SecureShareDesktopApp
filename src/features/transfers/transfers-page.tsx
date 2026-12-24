@@ -68,6 +68,7 @@ const statusVariant: Record<
   DOWNLOADING: "secondary",
   COMPLETED: "success",
   FAILED: "destructive",
+  REJECTED: "destructive",
   INTERRUPTED: "destructive",
   CANCELLED: "destructive",
 };
@@ -126,6 +127,46 @@ function IndeterminateProgress() {
   return (
     <div className="relative h-1.5 w-full overflow-hidden rounded-full bg-muted">
       <div className="absolute h-full w-1/3 animate-indeterminate rounded-full bg-primary" />
+    </div>
+  );
+}
+
+function FileName({ name }: { name: string }) {
+  const ref = React.useRef<HTMLSpanElement>(null);
+  const [overflow, setOverflow] = React.useState(false);
+
+  React.useEffect(() => {
+    const el = ref.current;
+    if (el) setOverflow(el.scrollWidth > el.clientWidth);
+  }, [name]);
+
+  // One loop covers a full copy plus the 2rem gap (~40px/s), then holds for
+  // the last 15% of the cycle before restarting seamlessly.
+  const scrollSeconds = Math.max(4, (name.length * 8 + 32) / 40);
+  const duration = `${scrollSeconds / 0.85}s`;
+
+  return (
+    <div
+      className="file-name-scroll w-96 max-w-full overflow-hidden"
+      data-overflow={overflow}
+      title={name}
+    >
+      <span
+        ref={ref}
+        className="file-name-compact block truncate text-sm font-medium"
+      >
+        {name}
+      </span>
+      {overflow && (
+        <span
+          className="file-name-track text-sm font-medium"
+          style={{ "--marquee-duration": duration } as React.CSSProperties}
+          aria-hidden="true"
+        >
+          <span className="shrink-0 pr-8">{name}</span>
+          <span className="shrink-0 pr-8">{name}</span>
+        </span>
+      )}
     </div>
   );
 }
@@ -218,15 +259,13 @@ export function TransfersPage() {
           <Table>
             <TableHeader>
               <TableRow>
-                <TableHead className="w-[360px]">File</TableHead>
+                <TableHead className="w-[560px]">File</TableHead>
 
                 <TableHead className="hidden md:table-cell">
                   Direction
                 </TableHead>
 
                 <TableHead className="hidden lg:table-cell">Device</TableHead>
-
-                <TableHead className="hidden lg:table-cell">Network</TableHead>
 
                 <TableHead>Status</TableHead>
 
@@ -239,7 +278,7 @@ export function TransfersPage() {
             <TableBody>
               {isLoading && (
                 <TableRow>
-                  <TableCell colSpan={7} className="py-10 text-center">
+                  <TableCell colSpan={6} className="py-10 text-center">
                     <Loader2 className="mx-auto h-5 w-5 animate-spin text-muted-foreground" />
                   </TableCell>
                 </TableRow>
@@ -248,7 +287,7 @@ export function TransfersPage() {
               {isError && transfers.length === 0 && (
                 <TableRow>
                   <TableCell
-                    colSpan={7}
+                    colSpan={6}
                     className="py-10 text-center text-destructive"
                   >
                     Failed to load transfers
@@ -280,9 +319,10 @@ export function TransfersPage() {
                     t.status === "IN_PROGRESS";
 
                   const elapsedSeconds =
+                    t.completedIn ??
                     (new Date(t.updatedAt).getTime() -
                       new Date(t.createdAt).getTime()) /
-                    1000;
+                      1000;
 
                   return (
                     <motion.tr
@@ -303,9 +343,7 @@ export function TransfersPage() {
                           </div>
 
                           <div className="min-w-0 flex-1">
-                            <p className="truncate text-sm font-medium">
-                              {t.fileName}
-                            </p>
+                            <FileName name={t.fileName} />
 
                             <p className="text-xs text-muted-foreground">
                               {formatFileSize(t.fileSize)}
@@ -390,12 +428,6 @@ export function TransfersPage() {
                         </span>
                       </TableCell>
 
-                      <TableCell className="hidden lg:table-cell">
-                        <span className="text-sm text-muted-foreground">
-                          {t.networkType}
-                        </span>
-                      </TableCell>
-
                       <TableCell>
                         <Badge variant={statusVariant[t.status] ?? "default"}>
                           {t.status}
@@ -445,7 +477,7 @@ export function TransfersPage() {
                                 </DropdownMenuItem>
                               </>
                             )} */}
-                            {t.senderDeviceId != t.receiverDeviceId &&
+                            {!t.sentByMe &&
                               t.status === "PENDING" && (
                                 <>
                                   <DropdownMenuItem
@@ -556,7 +588,7 @@ export function TransfersPage() {
               {!isLoading && !isError && transfers.length === 0 && (
                 <TableRow>
                   <TableCell
-                    colSpan={7}
+                    colSpan={6}
                     className="py-10 text-center text-muted-foreground"
                   >
                     No transfers found
@@ -566,7 +598,7 @@ export function TransfersPage() {
 
               {isFetchingMore && (
                 <TableRow>
-                  <TableCell colSpan={7} className="py-4 text-center">
+                  <TableCell colSpan={6} className="py-4 text-center">
                     <Loader2 className="mx-auto h-4 w-4 animate-spin text-muted-foreground" />
                   </TableCell>
                 </TableRow>
@@ -574,7 +606,7 @@ export function TransfersPage() {
 
               {hasMore && !isFetchingMore && (
                 <TableRow ref={loadMoreRef}>
-                  <TableCell colSpan={7} className="h-0 p-0" />
+                  <TableCell colSpan={6} className="h-0 p-0" />
                 </TableRow>
               )}
             </TableBody>
