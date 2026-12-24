@@ -1168,12 +1168,10 @@ impl UploadManager {
                 "receiver already holds every chunk; nothing to send"
             );
 
-            let _ = self
-                .transfer_events
-                .send(TransferEvent::Completed(
-                    transfer_id,
-                    state.started_at.elapsed().as_secs(),
-                ));
+            let _ = self.transfer_events.send(TransferEvent::Completed(
+                transfer_id,
+                state.started_at.elapsed().as_secs(),
+            ));
 
             return Ok(state.snapshot());
         }
