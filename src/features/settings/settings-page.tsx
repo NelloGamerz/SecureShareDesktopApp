@@ -83,16 +83,25 @@ export function SettingsPage() {
                 <div className="grid gap-4 sm:grid-cols-2">
                   <div className="space-y-2">
                     <Label htmlFor="firstName">First name</Label>
-                    <Input id="firstName" defaultValue={user.firstName} />
+                    <Input id="firstName" defaultValue={user.firstName} readOnly disabled />
                   </div>
                   <div className="space-y-2">
                     <Label htmlFor="lastName">Last name</Label>
-                    <Input id="lastName" defaultValue={user.lastName} />
+                    <Input id="lastName" defaultValue={user.lastName} readOnly disabled />
                   </div>
                 </div>
                 <div className="space-y-2">
                   <Label htmlFor="email">Email</Label>
-                  <Input id="email" type="email" defaultValue={user.email} />
+                  <Input
+                    id="email"
+                    type="email"
+                    defaultValue={user.email}
+                    readOnly
+                    disabled
+                  />
+                  <p className="text-xs text-muted-foreground">
+                    Email can't be changed here.
+                  </p>
                 </div>
                 {/* <div className="flex justify-end">
                   <Button size="sm">Save changes</Button>

@@ -265,10 +265,15 @@ impl EventDispatcher {
         }
     }
 
-    pub async fn notify_transfer_completed(&self, transfer_id: &str) -> Result<(), AppError> {
+    pub async fn notify_transfer_completed(
+        &self,
+        transfer_id: &str,
+        completed_in: u64,
+    ) -> Result<(), AppError> {
         self.send_ws_message(serde_json::json!({
             "type": "TRANSFER_COMPLETED",
-            "transferId": transfer_id
+            "transferId": transfer_id,
+            "completedIn": completed_in
         }))
         .await
     }
@@ -305,8 +310,8 @@ impl EventDispatcher {
     ) {
         while let Some(event) = rx.recv().await {
             match event {
-                TransferEvent::Completed(id) => {
-                    if let Err(e) = self.notify_transfer_completed(&id).await {
+                TransferEvent::Completed(id, completed_in) => {
+                    if let Err(e) = self.notify_transfer_completed(&id, completed_in).await {
                         tracing::error!("failed sending transfer complete websocket event: {}", e);
                     }
                 }

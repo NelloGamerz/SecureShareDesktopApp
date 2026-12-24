@@ -84,6 +84,79 @@ export interface OrganizationOverview {
   stats: OrgStats | null;
 }
 
+// --- Audit logs ---
+
+export const AUDIT_ACTIONS = [
+  "INVITATION_SENT",
+  "INVITATION_ACCEPTED",
+  "INVITATION_DECLINED",
+  "INVITATION_CANCELLED",
+  "MEMBER_REMOVED",
+  "TRANSFER_CREATED",
+  "TRANSFER_ACCEPTED",
+  "TRANSFER_REJECTED",
+  "TRANSFER_CANCELLED",
+  "TRANSFER_COMPLETED",
+  "TRANSFER_FAILED",
+] as const;
+
+export type AuditAction = (typeof AUDIT_ACTIONS)[number];
+export type AuditActorRole = "OWNER" | "ADMIN" | "MEMBER" | null;
+
+export interface AuditLog {
+  id: number;
+  occurredAt: string;
+  actorId: string;
+  actorName: string | null;
+  actorRole: AuditActorRole;
+  action: AuditAction;
+  targetType: string | null;
+  targetId: string | null;
+  targetLabel: string | null;
+  targetUserId: string | null;
+  targetUserName: string | null;
+  fromDeviceId: string | null;
+  fromDeviceName: string | null;
+  toDeviceId: string | null;
+  toDeviceName: string | null;
+  metadata: Record<string, string>;
+}
+
+export interface CursorPage<T> {
+  items: T[];
+  nextCursor: string | null;
+  hasMore: boolean;
+}
+
+export interface AuditLogFilters {
+  action?: AuditAction;
+  actor?: string;
+}
+
+export async function fetchAuditLogs(
+  {
+    cursor,
+    limit = 20,
+    action,
+    actor,
+  }: AuditLogFilters & { cursor?: string | null; limit?: number },
+  signal?: AbortSignal,
+): Promise<CursorPage<AuditLog>> {
+  const { data } = await api.get<CursorPage<AuditLog>>(
+    "/organization/audit-logs",
+    {
+      params: {
+        cursor: cursor || undefined,
+        limit,
+        action: action || undefined,
+        actor: actor || undefined,
+      },
+      signal,
+    },
+  );
+  return data;
+}
+
 // --- API functions ---
 
 export async function fetchOrganizationOverview(): Promise<OrganizationOverview> {

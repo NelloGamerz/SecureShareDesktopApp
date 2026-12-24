@@ -71,17 +71,15 @@ export function DevicesPage() {
   const { data: devices, isLoading, isError, error, refetch } = useDevices();
 
   // Derived from the device list already on hand, so the page makes no separate
-  // health request. Thresholds match the per-device health colouring.
+  // request. Status compared case-insensitively to match the card badge.
   const health = useMemo(() => {
     const all = devices ?? [];
 
     return {
       total: all.length,
-      online: all.filter((device) => device.status === "online").length,
-      warning: all.filter(
-        (device) => device.health < 80 && device.health >= 50,
+      online: all.filter(
+        (device) => device.status.toLowerCase() === "online",
       ).length,
-      critical: all.filter((device) => device.health < 50).length,
     };
   }, [devices]);
 
@@ -115,22 +113,12 @@ export function DevicesPage() {
 
       {/* Health summary */}
       {health.total > 0 && (
-        <div className="mb-4 grid grid-cols-2 gap-3 sm:grid-cols-4">
+        <div className="mb-4 grid grid-cols-2 gap-3">
           <HealthChip label="Total" value={health.total} />
           <HealthChip
             label="Online"
             value={health.online}
             accent="text-success"
-          />
-          <HealthChip
-            label="Warning"
-            value={health.warning}
-            accent="text-warning"
-          />
-          <HealthChip
-            label="Critical"
-            value={health.critical}
-            accent="text-destructive"
           />
         </div>
       )}

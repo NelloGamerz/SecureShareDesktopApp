@@ -8,6 +8,7 @@ import { cn } from "@/lib/utils";
 import {
   useCanAccessBilling,
   useCanAccessMembers,
+  useCanAccessAuditLogs,
 } from "@/features/auth/auth-hooks";
 import { useOrganizationOverview } from "@/features/organization/organization-hooks";
 
@@ -17,6 +18,7 @@ export function MobileDrawer() {
 
   const { canAccessBilling } = useCanAccessBilling();
   const { canAccessMembers } = useCanAccessMembers();
+  const { canAccessAuditLogs } = useCanAccessAuditLogs();
   const { data: organizationOverview } = useOrganizationOverview();
 
   const organizationLabel =
@@ -30,6 +32,10 @@ export function MobileDrawer() {
     )
     .filter((item) => {
       if (item.to === "/members" && !canAccessMembers) {
+        return false;
+      }
+
+      if (item.to === "/audit-logs" && !canAccessAuditLogs) {
         return false;
       }
 

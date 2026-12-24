@@ -4,8 +4,9 @@ import {
   HardDrive,
   Building2,
   Users,
-  CreditCard,
+  // CreditCard,
   // Activity,
+  ScrollText,
   Settings,
   type LucideIcon,
 } from 'lucide-react';
@@ -50,19 +51,25 @@ export const navItems: NavItem[] = [
     icon: Users,
     description: 'Team members and roles',
   },
-  {
-    title: 'Billing',
-    to: '/billing',
-    icon: CreditCard,
-    description: 'Plans, invoices and payment methods',
-    hideForRestrictedMembers: true,
-  },
+  // {
+  //   title: 'Billing',
+  //   to: '/billing',
+  //   icon: CreditCard,
+  //   description: 'Plans, invoices and payment methods',
+  //   hideForRestrictedMembers: true,
+  // },
   // {
   //   title: 'Activity',
   //   to: '/activity',
   //   icon: Activity,
   //   description: 'Audit log and activity feed',
   // },
+  {
+    title: 'Audit Logs',
+    to: '/audit-logs',
+    icon: ScrollText,
+    description: 'Organization activity log',
+  },
   {
     title: 'Settings',
     to: '/settings',

@@ -1,9 +1,15 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  useInfiniteQuery,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import {
   cancelInvitation,
   changeMemberRole,
   createOrganization,
   deleteOrganization,
+  fetchAuditLogs,
   fetchInvitations,
   fetchMembers,
   fetchOrganizationOverview,
@@ -11,6 +17,7 @@ import {
   inviteMember,
   removeMember,
   updateOrganization,
+  type AuditAction,
   type CreateOrgInput,
   type Invitation,
   type Member,
@@ -43,6 +50,21 @@ export function useInvitations() {
   return useQuery({
     queryKey: INVITATIONS_KEY,
     queryFn: fetchInvitations,
+    staleTime: 30_000,
+  });
+}
+
+export function useAuditLogs(filters: {
+  action?: AuditAction;
+  actor?: string;
+}) {
+  return useInfiniteQuery({
+    queryKey: ["organization-audit-logs", filters],
+    queryFn: ({ pageParam, signal }) =>
+      fetchAuditLogs({ ...filters, cursor: pageParam }, signal),
+    initialPageParam: null as string | null,
+    getNextPageParam: (last) =>
+      last.hasMore && last.nextCursor ? last.nextCursor : undefined,
     staleTime: 30_000,
   });
 }
