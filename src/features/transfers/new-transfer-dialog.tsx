@@ -53,6 +53,9 @@ async function selectPaths(options: PickerOptions): Promise<string[]> {
   const result = await open({
     multiple: options.multiple,
     directory: options.directory,
+    // Without this the dialog only grants the fs scope the folder's direct
+    // children, so the recursive size walk fails on nested subfolders.
+    recursive: Boolean(options.directory),
   });
 
   if (!result) {
@@ -80,6 +83,20 @@ async function pathSize(path: string): Promise<number> {
   }
 
   return total;
+}
+
+async function folderHasFiles(path: string): Promise<boolean> {
+  for (const entry of await readDir(path)) {
+    if (entry.isFile) {
+      return true;
+    }
+
+    if (entry.isDirectory && (await folderHasFiles(await join(path, entry.name)))) {
+      return true;
+    }
+  }
+
+  return false;
 }
 
 function displayPath(path: string) {
@@ -610,9 +627,36 @@ export function NewTransferDialog({
         directory,
       });
 
-      if (selected.length > 0) {
-        setPaths((current) => [...new Set([...current, ...selected])]);
+      if (selected.length === 0) {
+        return;
       }
+
+      if (directory) {
+        const nonEmpty: string[] = [];
+        const empty: string[] = [];
+
+        for (const path of selected) {
+          if (await folderHasFiles(path)) {
+            nonEmpty.push(path);
+          } else {
+            empty.push(path);
+          }
+        }
+
+        if (empty.length > 0) {
+          setPickerError(
+            `Empty folders can't be sent: ${empty.map(displayPath).join(", ")}`,
+          );
+        }
+
+        if (nonEmpty.length > 0) {
+          setPaths((current) => [...new Set([...current, ...nonEmpty])]);
+        }
+
+        return;
+      }
+
+      setPaths((current) => [...new Set([...current, ...selected])]);
     } catch (error) {
       setPickerError(error instanceof Error ? error.message : String(error));
     }
@@ -628,6 +672,12 @@ export function NewTransferDialog({
     }
 
     try {
+      for (const path of paths) {
+        if ((await stat(path)).isDirectory && !(await folderHasFiles(path))) {
+          throw new Error(`"${displayPath(path)}" is an empty folder and can't be sent.`);
+        }
+      }
+
       const deviceInfo = await getDeviceInfo();
 
       const files = await Promise.all(
