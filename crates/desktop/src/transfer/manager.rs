@@ -280,6 +280,12 @@ impl UploadManager {
         let scan_started = Instant::now();
         let files = scanner::scan(&paths).await?;
 
+        if files.is_empty() {
+            return Err(TransferError::Invalid(
+                "no files found in the selected folder".into(),
+            ));
+        }
+
         tracing::info!(
             transfer_id = %metadata.transfer_id,
             files = files.len(),
