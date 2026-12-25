@@ -30,7 +30,7 @@ tauri-build = { version = "2", features = [] }
 vilsend-core = { path = "../core" }
 # The `devtools` feature is deliberately NOT enabled: it is what lets a
 # release build open a web inspector. Debug builds keep devtools regardless.
-tauri = { version = "2", features = [] }
+tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-opener = "2"
 tauri-plugin-dialog = "2"
 tauri-plugin-fs = "2"

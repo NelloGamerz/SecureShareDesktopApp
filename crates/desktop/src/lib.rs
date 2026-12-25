@@ -86,11 +86,36 @@ use commands::device::{create_device_identity, detect_device_type};
 
 use state::cloudflared_state::Cloudflared;
 
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::Manager;
 
 use utils::config::AppConfig;
 
 use crate::services::KeyringService;
+
+fn show_main_window<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
+fn stop_cloudflared<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    let state = app.state::<Cloudflared>();
+    let mut guard = match state.process.lock() {
+        Ok(guard) => guard,
+        Err(_) => return,
+    };
+
+    if let Some(mut child) = guard.take() {
+        tracing::info!("Stopping cloudflared...");
+        let _ = child.kill();
+        let _ = child.wait();
+        tracing::info!("cloudflared stopped");
+    }
+}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -106,9 +131,7 @@ pub fn run() {
     #[cfg(any(target_os = "windows", target_os = "linux"))]
     let builder =
         tauri::Builder::default().plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.set_focus();
-            }
+            show_main_window(app);
         }));
 
     #[cfg(not(any(target_os = "windows", target_os = "linux")))]
@@ -486,6 +509,36 @@ pub fn run() {
                 }
             }
 
+            // System tray: the app keeps running hidden when its window is closed.
+            let show_item = MenuItem::with_id(app, "show", "Show Vilsend", true, None::<&str>)?;
+            let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+            let tray_menu = Menu::with_items(app, &[&show_item, &quit_item])?;
+
+            TrayIconBuilder::with_id("main")
+                .icon(app.default_window_icon().expect("app icon missing").clone())
+                .tooltip("Vilsend")
+                .menu(&tray_menu)
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app, event| match event.id().as_ref() {
+                    "show" => show_main_window(app),
+                    "quit" => {
+                        stop_cloudflared(app);
+                        app.exit(0);
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        show_main_window(tray.app_handle());
+                    }
+                })
+                .build(app)?;
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -531,26 +584,14 @@ pub fn run() {
         ])
         // .run(tauri::generate_context!())
         // .expect("error while running tauri application");
-        .on_window_event(|window, event| {
-            if let tauri::WindowEvent::Destroyed = event {
-                let state = window.state::<Cloudflared>();
-
-                {
-                    let mut guard = match state.process.lock() {
-                        Ok(guard) => guard,
-                        Err(_) => return,
-                    };
-
-                    if let Some(mut child) = guard.take() {
-                        tracing::info!("Stopping cloudflared...");
-
-                        let _ = child.kill();
-                        let _ = child.wait();
-
-                        tracing::info!("cloudflared stopped");
-                    }
-                } // <-- guard is dropped here
+        .on_window_event(|window, event| match event {
+            // Closing the main window hides it to the tray; only Quit exits.
+            tauri::WindowEvent::CloseRequested { api, .. } if window.label() == "main" => {
+                api.prevent_close();
+                let _ = window.hide();
             }
+            tauri::WindowEvent::Destroyed => stop_cloudflared(window.app_handle()),
+            _ => {}
         })
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
