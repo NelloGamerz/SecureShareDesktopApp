@@ -1,5 +1,5 @@
 import { motion } from 'framer-motion';
-import { Download, Moon, Palette, Settings2, User } from 'lucide-react';
+import { Bug, Download, Moon, Palette, Settings2, User } from 'lucide-react';
 import { open } from '@tauri-apps/plugin-dialog';
 import { useEffect, useState } from 'react';
 import { Button } from '@/components/ui/button';
@@ -13,6 +13,7 @@ import { PageContainer, PageHeader } from '@/components/layout/page-header';
 import { useUIStore } from '@/store/ui-store';
 import { useCurrentUser } from '@/providers/auth-guard';
 import { getDefaultDownloadLocation, setDefaultDownloadLocation } from '@/api/tauri';
+import { BugReportCard } from './bug-report-card';
 
 export function SettingsPage() {
   const theme = useUIStore((s) => s.theme);
@@ -68,6 +69,10 @@ export function SettingsPage() {
           <TabsTrigger value="appearance" className="gap-2">
             <Palette className="h-4 w-4" />
             Appearance
+          </TabsTrigger>
+          <TabsTrigger value="report" className="gap-2">
+            <Bug className="h-4 w-4" />
+            Report a bug
           </TabsTrigger>
         </TabsList>
 
@@ -234,6 +239,13 @@ export function SettingsPage() {
                 </div>
               </CardContent>
             </Card>
+          </motion.div>
+        </TabsContent>
+
+        {/* Report a bug */}
+        <TabsContent value="report">
+          <motion.div initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }}>
+            <BugReportCard />
           </motion.div>
         </TabsContent>
       </Tabs>
